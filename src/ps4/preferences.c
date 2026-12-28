@@ -12,7 +12,7 @@
 #include <unistd.h>
 #endif
 #define PREFERENCE_BYTES 256u
-void psmtp_preferences_defaults(psmtp_preferences *p){memset(p,0,sizeof(*p));}
+void psmtp_preferences_defaults(psmtp_preferences *p){memset(p,0,sizeof(*p));p->install_mode=PSMTP_INSTALL_PHONE_DIRECT;}
 static int valid(const psmtp_preferences *p){
     return p && (p->list_view==0 || p->list_view==1) && p->sort_mode>=0 &&
         p->sort_mode<PSMTP_SORT_COUNT && (p->speed_boost==0 || p->speed_boost==1) &&

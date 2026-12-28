@@ -359,20 +359,54 @@ static void transfer_dynamic(void){
 }
 static void transfer_overlay(void){transfer_static();transfer_dynamic();}
 static void install_confirmation(void){
-    char size[64];bytes_text(size,sizeof(size),panel->source_total);
-    ui_shadow(535,288,850,506,12);ui_box(535,288,850,506,12,PANEL,LINE,2);ui_text(577,318,31,766,"Install this package?",WHITE);
-    text_lines(577,376,27,766,2,panel->name,WHITE);ui_text(577,467,24,766,size,MUTED);
-    ui_text(577,521,22,150,"Source",MUTED);ui_text(745,521,25,598,panel->destination?panel->destination:"Selected device",WHITE);
-    ui_text(577,565,21,766,panel->notice_text?panel->notice_text:"",MUTED);
-    if(panel->action==5){
-        ui_text(577,611,23,766,"Install directly from phone.",MUTED);
-        ui_text(577,648,22,766,"Keep PSMTP open and your phone connected.",MUTED);
-    }else if(panel->action==3){
-        ui_text(577,611,23,766,"Copy from phone, then install.",MUTED);
-        ui_text(577,648,22,766,"The saved package stays available until installation finishes.",MUTED);
-    }else ui_text(577,623,23,766,"The source PKG stays on your device.",MUTED);
-    ui_box(1020,708,300,51,7,RGB(204,198,207),WHITE,1);ui_button(UI_BTN_CROSS,1052,718,28,RGB(34,29,34));ui_center(1094,716,26,200,"Install",RGB(34,29,34));control_hint(582,718,25,400,"Circle  Cancel",WHITE);
+    char size[64],free_txt[64],direct_txt[64],fast_txt[64],saved_txt[64],line[192];
+    int from_phone=(panel->action==3 || panel->action==5);
+    int direct=(panel->action==5 || panel->install_choice_direct);
+    bytes_text(size,sizeof(size),panel->source_total);
+    ui_shadow(515,230,890,600,12);ui_box(515,230,890,600,12,PANEL,LINE,2);
+    ui_text(557,260,31,806,"Install this package?",WHITE);
+    text_lines(557,316,27,806,2,panel->name,WHITE);
+    ui_text(557,402,24,220,size,MUTED);
+    ui_text(780,404,21,580,panel->notice_text?panel->notice_text:"",MUTED);
+    ui_text(557,446,22,150,"Source",MUTED);
+    ui_text(725,446,24,638,panel->destination?panel->destination:"Selected device",WHITE);
+    /* Space breakdown box */
+    ui_box(557,494,806,120,8,RGB(23,21,23),LINE,1);
+    if(panel->install_space_known)bytes_text(free_txt,sizeof(free_txt),panel->install_free_bytes);
+    else strcpy(free_txt,"Unknown");
+    bytes_text(direct_txt,sizeof(direct_txt),panel->install_required_direct);
+    bytes_text(fast_txt,sizeof(fast_txt),panel->install_required_fast);
+    snprintf(line,sizeof(line),"Free on PS4: %s",free_txt);
+    ui_text(580,509,22,760,line,WHITE);
+    if(from_phone){
+        int direct_low=panel->install_space_known && panel->install_free_bytes<panel->install_required_direct;
+        int fast_low=panel->install_space_known && panel->install_free_bytes<panel->install_required_fast;
+        if(panel->install_required_fast>panel->install_required_direct)
+            bytes_text(saved_txt,sizeof(saved_txt),panel->install_required_fast-panel->install_required_direct);
+        else strcpy(saved_txt,"0 B");
+        snprintf(line,sizeof(line),"Direct (no copy): %s   (saves %s)%s",direct_txt,saved_txt,direct?"  [Active]":"");
+        ui_text(580,545,21,760,line,direct_low?UI_GOLD:direct?WHITE:MUTED);
+        snprintf(line,sizeof(line),"Fast (copy first): %s%s%s",fast_txt,!direct?"  [Active]":"",fast_low?"  (low space)":"");
+        ui_text(580,578,21,760,line,fast_low?UI_GOLD:!direct?WHITE:MUTED);
+    }else{
+        int low=panel->install_space_known && panel->install_free_bytes<panel->install_required_direct;
+        snprintf(line,sizeof(line),"Required space: %s",direct_txt);
+        ui_text(580,552,22,760,line,low?UI_GOLD:WHITE);
+    }
+    if(direct && from_phone){
+        ui_text(557,636,22,806,"Direct mode: installs from phone without extra PKG copy.",WHITE);
+        ui_text(557,672,21,806,"Keep PSMTP open and phone unlocked/connected.",MUTED);
+    }else if(from_phone){
+        if(!panel->install_direct_supported)
+            ui_text(557,636,22,806,"Direct unavailable on this phone. Using Fast mode.",UI_GOLD);
+        else
+            ui_text(557,636,22,806,"Fast mode: copies PKG to /data first, then installs it.",WHITE);
+        ui_text(557,672,21,806,"Saved copy stays until installation finishes.",MUTED);
+    }else ui_text(557,650,23,806,"The source PKG stays on your device.",MUTED);
+    ui_box(1063,750,300,51,7,RGB(204,198,207),WHITE,1);ui_button(UI_BTN_CROSS,1095,760,28,RGB(34,29,34));ui_center(1137,758,26,200,"Install",RGB(34,29,34));
+    control_hint(562,760,24,470,panel->install_direct_supported?"Square  Mode    Circle  Cancel":"Circle  Cancel",WHITE);
     ui_rect(0,951,1920,129,RGB(21,18,19));controller(78,986,0,"Install");controller(290,986,1,"Cancel");
+    if(panel->install_direct_supported)controller(500,986,UI_BTN_SQUARE,direct?"Switch to Fast":"Switch to Direct");
 }
 static void review_overlay(int operation) {
     char size[64],counts[160];const char *title=operation?(panel->action==2?"Delete selected items":panel->action==1?"Move selected items":"Copy selected items"):"Copy selected items";
@@ -478,7 +512,7 @@ static void install_mode_overlay(void){
     ui_shadow(370,240,1180,558,12);ui_box(370,240,1180,558,12,PANEL,LINE,2);ui_text(410,273,33,1100,"Installation Mode",WHITE);
     for(int i=0;i<2;++i){int y=350+i*136,selected=panel->index==(size_t)i;uint32_t c=selected?RGB(30,26,30):WHITE;
         ui_box(401,y-8,1118,118,8,selected?RGB(218,213,219):RGB(31,28,31),selected?WHITE:LINE,2);ui_ring(434,y+30,11,2,c,255);if(panel->install_mode==i)ui_box(428,y+24,12,12,6,c,0,0);
-        ui_text(474,y+8,28,1010,i?"Direct Installation from Phone":"Fast Installation (Default)",c);
+        ui_text(474,y+8,28,1010,i?"Direct Installation from Phone (Default)":"Fast Installation (Copy First)",c);
         ui_text(474,y+55,23,1010,i?"Install without an extra PKG copy on internal storage.":"Copy the PKG to internal storage, then install it.",c);
     }
     ui_text(411,668,23,1090,"Keep the app open and the source connected during installation.",MUTED);
@@ -529,7 +563,7 @@ static void settings_page(const char *status){
         }
         if(i==PSMTP_SETTINGS_INSTALL || i==PSMTP_SETTINGS_DOWNLOAD_MODE){
             ui_arrow(799,y+29,0,WHITE);ui_arrow(1070,y+29,1,WHITE);
-            const char *mode=i==PSMTP_SETTINGS_INSTALL?(panel->install_mode?"From Phone":"Fast (Default)"):
+            const char *mode=i==PSMTP_SETTINGS_INSTALL?(panel->install_mode?"Direct (Default)":"Fast (Copy)"):
                 (panel->direct_download==2?"Wireless":"USB");
             ui_center(825,y+30,27,236,mode,WHITE);
         }
@@ -540,8 +574,8 @@ static void settings_page(const char *status){
         settings_copy(1242,544,27,580,3,"Changes apply now and are saved. Your files and folders are kept.",MUTED);}
     else if(selected==PSMTP_SETTINGS_THEME){settings_copy(1242,362,28,580,4,"Press Left or Right to highlight a theme. Press Cross to apply it.",WHITE);}
     else if(selected==PSMTP_SETTINGS_UPDATE){settings_copy(1242,362,28,580,4,"Check Firebase for a newer version of PS MTP Explorer.",WHITE);}
-    else if(selected==PSMTP_SETTINGS_INSTALL){settings_copy(1242,362,28,580,4,"Choose the method for installing packages. Fast mode is recommended for most setups and is the default.",WHITE);
-        settings_copy(1242,543,27,580,5,panel->install_mode?"Direct mode reads the PKG from your phone. Keep networking enabled and your phone connected.":"Fast mode copies phone PKGs to internal storage first, then installs them. Internal and USB sources stay the same.",MUTED);}
+    else if(selected==PSMTP_SETTINGS_INSTALL){settings_copy(1242,362,28,580,4,"Choose the method for installing phone packages. Direct mode is the default to avoid duplicating large PKGs on /data.",WHITE);
+        settings_copy(1242,543,27,580,5,panel->install_mode?"Direct mode streams the PKG from your phone over local loopback. Keep PSMTP open and your phone unlocked and connected.":"Fast mode copies phone PKGs to /data first, then installs them. Requires space for both the PKG and installed game.",MUTED);}
     else if(selected==PSMTP_SETTINGS_DOWNLOAD){
         const char *message=panel->direct_download?"Choose USB or Wireless in Transfer Mode below.":
             "Turn on to receive downloads from the JetBird App.";

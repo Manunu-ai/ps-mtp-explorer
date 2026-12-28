@@ -22,6 +22,22 @@ int psmtp_install_prepare_stream(psmtp_install_session **,const char *,const psm
  * source. Only the owned staging copy is removed when the attempt ends. */
 int psmtp_install_stage(psmtp_install_session **,int,mtp_copy_progress,void *);
 int psmtp_install_begin(psmtp_install_session *,int);
+typedef struct {
+    int from_phone;
+    int direct_supported;
+    int space_known;
+    int direct_fits;
+    int fast_fits;
+    int recommended_direct;
+    uint64_t pkg_bytes;
+    uint64_t install_bytes;
+    uint64_t free_bytes;
+    uint64_t required_direct;
+    uint64_t required_fast;
+} psmtp_install_plan;
+int psmtp_install_can_phone_direct(const psmtp_install_session *);
+int psmtp_install_is_owned(const psmtp_install_session *);
+int psmtp_install_describe_plan(const psmtp_install_session *,int preferred_direct,psmtp_install_plan *,FILE *);
 /* Opt-in phone source; no network/staging is started until confirmed begin. */
 int psmtp_install_phone_direct(psmtp_install_session *,psmtp_phone_control,void *);
 /* The pointer remains live only when reader teardown could not safely drain. */

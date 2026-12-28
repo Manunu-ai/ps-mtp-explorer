@@ -60,6 +60,8 @@ typedef struct {
     const psmtp_metadata *(*metadata)(void *,size_t);void *metadata_user;
     const char *notice_title,*notice_text;
     int toolbar_focus,sort_mode,rename_allowed,can_create,install_percent,install_known,install_preparing;const char *edit_name,*edit_error;int keyboard_shift;
+    int install_space_known,install_direct_supported,install_choice_direct;
+    uint64_t install_free_bytes,install_required_direct,install_required_fast;
     const struct psmtp_viewer *viewer;
     const char (*text_rows)[256];
     size_t text_first,text_count;

@@ -133,6 +133,7 @@ int psmtp_install_prepare(psmtp_install_session **out,const psmtp_op_ref *ref,mt
     if(ref->location.kind==PSMTP_LOCATION_PHONE){s->client=client;if(!client || !client->session || client->poisoned){rc=MTP_STATE;goto fail;}
         rc=mtp_copy_probe(client,ref->handle,&ref->info,&s->phone,log);if(rc)goto fail;
         s->source.size=s->phone.size;
+        if(log)fprintf(log,"stage=phone-capabilities partial-supported=%d extended=%d streamed=%d size=%" PRIu64 " direct-ok=%d\n",s->phone.partial_supported,s->phone.extended,s->phone.streamed,s->source.size,s->phone.partial_supported && (s->source.size<UINT32_MAX || s->phone.extended));
     }else {if(strlen(ref->path)>=sizeof(parent)){rc=MTP_LIMIT;goto fail;}strcpy(parent,ref->path);slash=strrchr(parent,'/');if(!slash){rc=MTP_STATE;goto fail;}if(slash==parent)slash[1]=0;else *slash=0;
         s->pin=psmtp_native_directory(ref->location.root,parent);if(s->pin<0){rc=MTP_FILESYSTEM;goto fail;}s->fd=open(ref->path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);if(s->fd<0){rc=MTP_FILESYSTEM;goto fail;}
         if(!S_ISREG(ref->native.st_mode) || ref->native.st_size<0){rc=MTP_VERIFY;goto fail;}s->source.size=(uint64_t)ref->native.st_size;rc=source_check(s);if(rc)goto fail;
@@ -199,9 +200,40 @@ int psmtp_install_stage(psmtp_install_session **session,int confirmed,mtp_copy_p
     fprintf(s->log,"stage=install-copy validated=1 temporary=1 cleanup-on-attempt-end=1\n");
     local_session->temporary=1;local_session->staging=s->staging;s->temporary=0;(void)psmtp_install_close(s,0);*session=local_session;return 0;
 }
+int psmtp_install_can_phone_direct(const psmtp_install_session *s){
+    if(!s || !s->client)return 0;
+    return s->phone.partial_supported && (s->source.size<UINT32_MAX || s->phone.extended);
+}
+int psmtp_install_is_owned(const psmtp_install_session *s){
+    return s?s->owned:0;
+}
+int psmtp_install_describe_plan(const psmtp_install_session *s,int preferred_direct,psmtp_install_plan *plan,FILE *log){
+    uint64_t free_bytes=0,block=0;int space_rc;
+    if(!s || !plan)return MTP_STATE;
+    memset(plan,0,sizeof(*plan));
+    plan->from_phone=(s->client!=NULL);
+    plan->direct_supported=psmtp_install_can_phone_direct(s);
+    plan->pkg_bytes=s->source.size;
+    plan->install_bytes=s->info.install_bytes;
+    plan->required_direct=s->info.install_bytes;
+    plan->required_fast=(s->source.size>UINT64_MAX-s->info.install_bytes)?UINT64_MAX:(s->source.size+s->info.install_bytes);
+    space_rc=psmtp_native_space("/","/data",&free_bytes,&block,log);
+    if(!space_rc){
+        plan->space_known=1;
+        plan->free_bytes=free_bytes;
+        plan->direct_fits=(free_bytes>=plan->required_direct);
+        plan->fast_fits=(plan->required_fast!=UINT64_MAX && free_bytes>=plan->required_fast);
+    }else {
+        plan->direct_fits=1;
+        plan->fast_fits=(plan->required_fast!=UINT64_MAX);
+    }
+    plan->recommended_direct=(plan->from_phone && plan->direct_supported && preferred_direct)?1:0;
+    if(log)fprintf(log,"stage=install-plan from-phone=%d direct-supported=%d preferred-direct=%d recommended-direct=%d space-known=%d free=%" PRIu64 " direct-req=%" PRIu64 " fast-req=%" PRIu64 "\n",plan->from_phone,plan->direct_supported,preferred_direct,plan->recommended_direct,plan->space_known,plan->free_bytes,plan->required_direct,plan->required_fast);
+    return 0;
+}
 int psmtp_install_phone_direct(psmtp_install_session *s,psmtp_phone_control control,void *user){
     if(!s || !s->client || s->owned || s->temporary || !control)return MTP_STATE;
-    if(!s->phone.partial_supported || (s->source.size>=UINT32_MAX && !s->phone.extended))return MTP_UNSUPPORTED;
+    if(!psmtp_install_can_phone_direct(s))return MTP_UNSUPPORTED;
     s->direct=1;s->direct_boost=psmtp_stream_boost_get();s->direct_chunk=s->direct_boost && s->source.size>=8u*1024u*1024u?MTP_PARTIAL_BUFFER_BYTES:MTP_PARTIAL_BASE_BYTES;s->control=control;s->control_user=user;return 0;
 }
 static int direct_validate(void *user){return source_check(user);}
@@ -232,8 +264,12 @@ int psmtp_install_begin(psmtp_install_session *s,int confirmed){
     rc=sceUserServiceGetInitialUser(&user);if(rc){s->native_error=(uint32_t)rc;return rc;}
     memset(&params,0,sizeof(params));params.user=user;params.entitlement=5;params.id=s->info.content_id;params.url=s->url;params.name=s->ref.name;params.icon="";params.scenario="0";params.type=s->info.package_type;params.subtype="";params.size=s->source.size;params.option=0x10000;
     if(s->direct){int module=find_module("libSceBgft");psmtp_phone_source source=s->stream.read?s->stream:
-            (psmtp_phone_source){s,s->client,s->source.size,source_read,direct_validate,s->control,s->control_user,s->direct_chunk,NULL};
-        if(!s->stream.read)fprintf(s->log,"stage=install-phone-read speed-boost=%d mtp-request-max=%zu mode=buffered-range-pipeline\n",s->direct_boost,source.chunk_bytes);
+            (psmtp_phone_source){
+                .user=s,.client=s->client,.size=s->source.size,.read=source_read,.validate=direct_validate,
+                .control=s->control,.control_user=s->control_user,.chunk_bytes=s->direct_chunk,
+                .available=NULL,.validate_interval_ms=5000u,.head_cache_bytes=512u*1024u
+            };
+        if(!s->stream.read)fprintf(s->log,"stage=install-phone-read speed-boost=%d mtp-request-max=%zu mode=shared-lru-cache validate-interval-ms=5000 head-cache=524288\n",s->direct_boost,source.chunk_bytes);
         service.url=NULL;s->install_step=PSMTP_INSTALL_REGISTER;
         if(symbol(module,s->info.patch?"sceBgftServiceIntDebugDownloadRegisterPkg":"sceBgftServiceIntDownloadRegisterTask",&service.url,sizeof(service.url))){log_install_failure(s,MTP_UNSUPPORTED);return MTP_UNSUPPORTED;}
         rc=psmtp_phone_server_open(&s->bridge,&source,s->url,sizeof(s->url),s->log);if(rc){log_install_failure(s,rc);return rc;}

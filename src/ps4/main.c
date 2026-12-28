@@ -863,7 +863,7 @@ static void installation_mode_picker(void){psmtp_console_selection s={0};s.view=
         buttons=read_buttons();if(buttons&(ORBIS_PAD_BUTTON_CIRCLE|ORBIS_PAD_BUTTON_OPTIONS))break;
         if(buttons&(ORBIS_PAD_BUTTON_LEFT|ORBIS_PAD_BUTTON_RIGHT))s.index=1-s.index;
         if((buttons&ORBIS_PAD_BUTTON_UP) && s.index)--s.index;if((buttons&ORBIS_PAD_BUTTON_DOWN) && s.index<1)++s.index;
-        if(buttons&ORBIS_PAD_BUTTON_CROSS){app.install_mode=(int)s.index;save_preferences();fprintf(app.stream,"stage=settings installation-mode=%d default=fast persistence=file\n",app.install_mode);break;}(void)sceKernelUsleep(1000);
+        if(buttons&ORBIS_PAD_BUTTON_CROSS){app.install_mode=(int)s.index;save_preferences();fprintf(app.stream,"stage=settings installation-mode=%d default=direct persistence=file\n",app.install_mode);break;}(void)sceKernelUsleep(1000);
     }(void)psmtp_screen_buttons();
 }
 static void explorer_menu(int settings) {
@@ -895,7 +895,7 @@ static void explorer_menu(int settings) {
         }
         if(settings && menu.index==PSMTP_SETTINGS_INSTALL && (buttons&(ORBIS_PAD_BUTTON_LEFT|ORBIS_PAD_BUTTON_RIGHT))){
             app.install_mode=1-app.install_mode;save_preferences();
-            fprintf(app.stream,"stage=settings installation-mode=%d default=fast persistence=file input=left-right\n",app.install_mode);continue;
+            fprintf(app.stream,"stage=settings installation-mode=%d default=direct persistence=file input=left-right\n",app.install_mode);continue;
         }
         if(settings && menu.index==PSMTP_SETTINGS_DOWNLOAD_MODE && (buttons&(ORBIS_PAD_BUTTON_LEFT|ORBIS_PAD_BUTTON_RIGHT))){
             int mode=(buttons&ORBIS_PAD_BUTTON_LEFT)?1:2;
@@ -1104,13 +1104,19 @@ static void notice_dialog(const char *title,const char *text){
     (void)psmtp_screen_buttons();
 }
 typedef struct {
-    int step,cancel,previous_rc,cleanup_rc,direct;psmtp_install_session **session;
+    int step,cancel,previous_rc,cleanup_rc,direct,preferred_direct;psmtp_install_session **session;
     const psmtp_op_ref *source;mtp_client *client;psmtp_pkg_info *info;psmtp_install_report *report;
+    psmtp_install_plan *plan;
 } install_work;
 static int install_background(void *v,psmtp_work *w){
     install_work *t=v;int rc=0;
     if(t->step!=3 && psmtp_work_cancelled(w))return MTP_CANCELLED;
-    if(t->step==0){t->report->failure.step=PSMTP_INSTALL_INSPECT;return psmtp_install_prepare(t->session,t->source,t->client,t->info,psmtp_work_log(w));}
+    if(t->step==0){
+        t->report->failure.step=PSMTP_INSTALL_INSPECT;
+        rc=psmtp_install_prepare(t->session,t->source,t->client,t->info,psmtp_work_log(w));
+        if(!rc && t->plan)(void)psmtp_install_describe_plan(*t->session,t->preferred_direct,t->plan,psmtp_work_log(w));
+        return rc;
+    }
     if(t->step==1){rc=psmtp_install_stage(t->session,1,psmtp_work_progress,w);if(rc)psmtp_install_get_failure(*t->session,rc,&t->report->failure);return rc;}
     if(t->step==2){
         if(t->direct){rc=psmtp_install_phone_direct(*t->session,psmtp_work_source_state,w);if(rc){psmtp_install_get_failure(*t->session,rc,&t->report->failure);return rc;}}
@@ -1134,20 +1140,36 @@ static int install_background(void *v,psmtp_work *w){
     return psmtp_install_close_session(t->session,t->cancel || t->previous_rc!=0,&t->report->native_error);
 }
 static int install_selection(void){
-    psmtp_op_ref source;psmtp_pkg_info info;psmtp_install_session *session=NULL;psmtp_install_report report={0};copy_ui ui={0};int rc,close_rc,cleanup_rc=0;char error[384];uint32_t buttons;
-    install_work task={0};task.session=&session;task.source=&source;task.client=app.phone_current?app.phone_current->client:NULL;task.info=&info;task.report=&report;
-    task.direct=task.client && app.install_mode==PSMTP_INSTALL_PHONE_DIRECT;
+    psmtp_op_ref source;psmtp_pkg_info info;psmtp_install_plan plan={0};psmtp_install_session *session=NULL;psmtp_install_report report={0};copy_ui ui={0};int rc,close_rc,cleanup_rc=0,fallback_used=0,pre_owned=0;char error[384];uint32_t buttons;
+    install_work task={0};task.session=&session;task.source=&source;task.client=app.phone_current?app.phone_current->client:NULL;task.info=&info;task.report=&report;task.plan=&plan;
+    task.preferred_direct=(app.install_mode==PSMTP_INSTALL_PHONE_DIRECT);
     preview_quiet();rc=capture_selection(&source);if(rc)return rc;app.copying=1;app.progress_hidden=0;
     ui.panel.name=source.name;ui.panel.view=PSMTP_VIEW_TRANSFERS;
     rc=background_call(&ui,install_background,&task,task.client,copy_progress,1);if(rc)goto done;
-    ui.panel.view=PSMTP_VIEW_INSTALL_CONFIRM;ui.panel.action=task.direct?5:source.location.kind==PSMTP_LOCATION_PHONE?3:0;ui.panel.name=source.name;ui.panel.source_total=info.size;ui.panel.destination=source.location.label;ui.panel.notice_text=info.content_id;
+    task.direct=plan.recommended_direct;
+    ui.panel.view=PSMTP_VIEW_INSTALL_CONFIRM;
+    ui.panel.action=task.direct?5:source.location.kind==PSMTP_LOCATION_PHONE?3:0;
+    ui.panel.name=source.name;ui.panel.source_total=info.size;ui.panel.destination=source.location.label;ui.panel.notice_text=info.content_id;
+    ui.panel.install_space_known=plan.space_known;ui.panel.install_free_bytes=plan.free_bytes;
+    ui.panel.install_required_direct=plan.required_direct;ui.panel.install_required_fast=plan.required_fast;
+    ui.panel.install_direct_supported=plan.direct_supported;ui.panel.install_choice_direct=task.direct;
     (void)psmtp_screen_buttons();
     for(;;){draw_ui(&app.ring,0,"Confirm package installation.",1,app.scan_status,&ui.panel,NULL);
         if(psmtp_screen_error() || !psmtp_screen_pad_ready()){rc=MTP_CANCELLED;goto done;}buttons=read_buttons();
-        if(buttons&(ORBIS_PAD_BUTTON_CIRCLE|ORBIS_PAD_BUTTON_OPTIONS)){rc=MTP_CANCELLED;goto done;}if(buttons&ORBIS_PAD_BUTTON_CROSS)break;sceKernelUsleep(1000);}
+        if(buttons&(ORBIS_PAD_BUTTON_CIRCLE|ORBIS_PAD_BUTTON_OPTIONS)){rc=MTP_CANCELLED;goto done;}
+        if(plan.from_phone && plan.direct_supported && (buttons&ORBIS_PAD_BUTTON_SQUARE)){
+            task.direct=!task.direct;
+            ui.panel.action=task.direct?5:3;
+            ui.panel.install_choice_direct=task.direct;
+            fprintf(app.stream,"stage=install-confirm toggle-direct=%d\n",task.direct);
+            continue;
+        }
+        if(buttons&ORBIS_PAD_BUTTON_CROSS)break;sceKernelUsleep(1000);}
     (void)psmtp_screen_buttons();
+run_install:
     if(source.location.kind==PSMTP_LOCATION_PHONE && !task.direct){
         ui.panel.view=PSMTP_VIEW_TRANSFERS;ui.panel.copy_mode=2;ui.panel.phase=MTP_COPY_RECEIVE;ui.panel.total=info.size;ui.panel.done=0;
+        memset(&ui.panel.transfer,0,sizeof(ui.panel.transfer));ui.started=ui.drawn=0;ui.timing_phase=0;app.progress_hidden=0;
         transfer_notice(0,0,0);
         task.step=1;rc=background_call(&ui,install_background,&task,task.client,copy_progress,1);transfer_notice(0,rc,1);if(rc)goto done;
         memset(&ui.panel.transfer,0,sizeof(ui.panel.transfer));ui.started=ui.drawn=0;ui.timing_phase=0;app.progress_hidden=0;
@@ -1159,12 +1181,33 @@ static int install_selection(void){
     ui.panel.install_percent=ui.panel.install_known=ui.panel.install_preparing=0;
     task.step=2;rc=background_call(&ui,install_background,&task,NULL,copy_progress,1);
     if(!rc && !report.complete)rc=MTP_STATE;
+    pre_owned=(rc!=0 && task.direct && !psmtp_install_is_owned(session) && !report.native_error && rc!=MTP_CANCELLED && rc!=MTP_NO_SPACE);
 done:
     task.step=3;task.previous_rc=rc;task.cancel=rc!=0;
     close_rc=session?background_call(&ui,install_background,&task,NULL,copy_progress,0):0;cleanup_rc=task.cleanup_rc;
     /* Failure to schedule cleanup must not leave an installer task running
      * while normal browsing resumes. Common exit cleanup owns every session. */
     if(session){fprintf(app.stream,"stage=install-cleanup-worker-unavailable status=%d safe-exit=1\n",close_rc);psmtp_ps4_exit(1,app.file);}
+    if(pre_owned && !close_rc && !fallback_used && plan.from_phone && task.client && !task.client->poisoned && (!plan.space_known || plan.fast_fits)){
+        char req_txt[48],free_txt[48],prompt[320];
+        psmtp_ui_size(req_txt,sizeof(req_txt),plan.required_fast);
+        if(plan.space_known)psmtp_ui_size(free_txt,sizeof(free_txt),plan.free_bytes);
+        else strcpy(free_txt,"Unknown");
+        snprintf(prompt,sizeof(prompt),"Direct mode failed before installation started.\nCopy PKG to /data and use Fast mode instead?\nRequired: %s   /   Free: %s",req_txt,free_txt);
+        fprintf(app.stream,"stage=install-direct-fallback-prompt status=%d\n",rc);
+        if(confirm_action("Direct installation unavailable",prompt)){
+            memset(&report,0,sizeof(report));
+            task.step=0;task.cancel=0;task.previous_rc=0;task.cleanup_rc=0;task.direct=0;task.preferred_direct=0;fallback_used=1;pre_owned=0;
+            ui.panel.name=source.name;ui.panel.view=PSMTP_VIEW_TRANSFERS;
+            rc=background_call(&ui,install_background,&task,task.client,copy_progress,1);
+            if(!rc)goto run_install;
+            task.step=3;task.previous_rc=rc;task.cancel=1;
+            close_rc=session?background_call(&ui,install_background,&task,NULL,copy_progress,0):0;cleanup_rc=task.cleanup_rc;
+            if(session){fprintf(app.stream,"stage=install-cleanup-worker-unavailable status=%d safe-exit=1\n",close_rc);psmtp_ps4_exit(1,app.file);}
+        }else {
+            rc=MTP_CANCELLED;
+        }
+    }
     if(close_rc){if(!rc && report.complete)cleanup_rc=close_rc;else rc=close_rc;}
     if(!rc){
         notice_dialog("Installation successful","PKG installed successfully.");
