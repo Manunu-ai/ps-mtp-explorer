@@ -86,8 +86,11 @@ jobs:
           $ld = (Resolve-Path '.tools/llvm18/bin/ld.lld.exe').Path
           $sdk = (Resolve-Path '.tools/sdk/OpenOrbis/PS4Toolchain').Path
           python tools/build_ps4.py --production --package --sdk "$sdk" --cc "$cc" --ld "$ld" --output build-ps4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/inspect_ps4.py build-ps4 --sdk "$sdk"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/verify_production_release.py build-ps4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload production PKG artifact
         uses: actions/upload-artifact@v4

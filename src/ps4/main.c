@@ -1139,6 +1139,7 @@ static int install_background(void *v,psmtp_work *w){
     if(!t->previous_rc && t->report->complete)t->cleanup_rc=psmtp_install_cleanup(*t->session);
     return psmtp_install_close_session(t->session,t->cancel || t->previous_rc!=0,&t->report->native_error);
 }
+static int confirm_action(const char *title,const char *message);
 static int install_selection(void){
     psmtp_op_ref source;psmtp_pkg_info info;psmtp_install_plan plan={0};psmtp_install_session *session=NULL;psmtp_install_report report={0};copy_ui ui={0};int rc,close_rc,cleanup_rc=0,fallback_used=0,pre_owned=0;char error[384];uint32_t buttons;
     install_work task={0};task.session=&session;task.source=&source;task.client=app.phone_current?app.phone_current->client:NULL;task.info=&info;task.report=&report;task.plan=&plan;
