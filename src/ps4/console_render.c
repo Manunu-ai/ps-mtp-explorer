@@ -573,7 +573,7 @@ static void settings_page(const char *status){
     if(selected==PSMTP_SETTINGS_RESET){settings_copy(1242,362,28,580,3,"Reset your app settings to their original values.",WHITE);
         settings_copy(1242,544,27,580,3,"Changes apply now and are saved. Your files and folders are kept.",MUTED);}
     else if(selected==PSMTP_SETTINGS_THEME){settings_copy(1242,362,28,580,4,"Press Left or Right to highlight a theme. Press Cross to apply it.",WHITE);}
-    else if(selected==PSMTP_SETTINGS_UPDATE){settings_copy(1242,362,28,580,4,"Check Firebase for a newer version of PS MTP Explorer.",WHITE);}
+    else if(selected==PSMTP_SETTINGS_UPDATE){settings_copy(1242,362,28,580,4,"Check GitHub for a newer version of PS MTP Explorer Next.",WHITE);}
     else if(selected==PSMTP_SETTINGS_INSTALL){settings_copy(1242,362,28,580,4,"Choose the method for installing phone packages. Direct mode is the default to avoid duplicating large PKGs on /data.",WHITE);
         settings_copy(1242,543,27,580,5,panel->install_mode?"Direct mode streams the PKG from your phone over local loopback. Keep PSMTP open and your phone unlocked and connected.":"Fast mode copies phone PKGs to /data first, then installs them. Requires space for both the PKG and installed game.",MUTED);}
     else if(selected==PSMTP_SETTINGS_DOWNLOAD){
