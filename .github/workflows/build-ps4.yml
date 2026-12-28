@@ -76,7 +76,7 @@ jobs:
         run: |
           $cc = (Resolve-Path '.tools/llvm18/bin/clang.exe').Path
           $sdk = (Resolve-Path '.tools/sdk/OpenOrbis/PS4Toolchain').Path
-          cmake -S . -B build-host -G Ninja -DCMAKE_C_COMPILER="$cc" -DOO_PS4_TOOLCHAIN="$sdk"
+          cmake -S . -B build-host -G Ninja -DCMAKE_C_COMPILER="$cc" -DCMAKE_C_FLAGS="-D_CRT_SECURE_NO_WARNINGS" -DOO_PS4_TOOLCHAIN="$sdk"
           cmake --build build-host
 
       - name: Build, inspect, and audit production PS4 PKG
