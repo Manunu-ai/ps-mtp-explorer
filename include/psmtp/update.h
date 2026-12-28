@@ -5,7 +5,7 @@
 #include "version.h"
 #define PSMTP_UPDATE_MANIFEST_LIMIT 4096u
 #define PSMTP_UPDATE_MAX_BYTES (512u*1024u*1024u)
-#define PSMTP_UPDATE_CONTENT_ID "IV0000-" PSMTP_TITLE_ID "_00-NUEEXMTP00000000"
+#define PSMTP_UPDATE_CONTENT_ID "IV0000-" PSMTP_TITLE_ID "_00-PSMTPREN00000000"
 typedef struct {
     int enabled;char version[6],url[2048];uint64_t size;uint8_t sha256[32];
 } psmtp_update_manifest;

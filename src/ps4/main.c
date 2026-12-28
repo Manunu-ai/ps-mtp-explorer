@@ -15,6 +15,7 @@
 #include "psmtp/version.h"
 #ifndef PSMTP_PRODUCTION
 #include "psmtp/log_paths.h"
+#include "psmtp/copy_paths.h"
 #endif
 #ifdef PSMTP_TEST_EXPLORER
 #include "ps4_explorer_test_api.h"
@@ -769,7 +770,7 @@ static void diagnostics(void) {
     panel.view=PSMTP_VIEW_LOGS;app.view=PSMTP_VIEW_LOGS;(void)psmtp_screen_buttons();
     for(;;) {
         if(app.monitor_live) (void)poll_devices(0);
-        draw_ui(&app.ring,app.scroll,"Diagnostics saved in /data/psmtp. Circle returns to the explorer.",1,app.scan_status,&panel,NULL);
+        draw_ui(&app.ring,app.scroll,"Diagnostics saved in " PSMTP_LOG_DIRECTORY ". Circle returns to the explorer.",1,app.scan_status,&panel,NULL);
         if(psmtp_screen_error() || !psmtp_screen_pad_ready()) break;
         buttons=read_buttons();if(buttons&(ORBIS_PAD_BUTTON_CIRCLE|ORBIS_PAD_BUTTON_OPTIONS)) break;
         scroll(buttons);sceKernelUsleep(1000);
@@ -783,8 +784,8 @@ static int rename_available(void){
     if(app.phone_current)return app.phone_current->rename_supported && mtp_nav_selected(app.phone_current)!=NULL;
     if(app.local_current && app.local_current->count){const char *p=app.local_current->entries[app.local_current->selected].path;
         if(!strncmp(p,"/mnt/usb",8) && strlen(p)>10)return 1;
-        if(!strncmp(p,"/data/",6) && strncmp(p,"/data/psmtp",11))return 1;
-        if(!strncmp(p,"/data/psmtp/copies/",18) || !strncmp(p,PSMTP_DOWNLOAD_DIRECTORY "/",sizeof(PSMTP_DOWNLOAD_DIRECTORY)))return 1;
+        if(!strncmp(p,"/data/",6) && strncmp(p,PSMTP_LOG_DIRECTORY,sizeof(PSMTP_LOG_DIRECTORY)-1))return 1;
+        if(!strncmp(p,PSMTP_COPY_DIRECTORY "/",sizeof(PSMTP_COPY_DIRECTORY)) || !strncmp(p,PSMTP_DOWNLOAD_DIRECTORY "/",sizeof(PSMTP_DOWNLOAD_DIRECTORY)))return 1;
     }return 0;
 }
 static int paste_available(void){return app.clipboard_active && ((app.phone_current && app.clipboard.location.kind!=PSMTP_LOCATION_PHONE) || (app.view==PSMTP_VIEW_LOCAL && app.local_current && !app.local_current->error));}

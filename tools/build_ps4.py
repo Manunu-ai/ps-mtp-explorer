@@ -35,7 +35,7 @@ SOURCES = ['src/ps4/lan_server.c','src/ps4/lan_identity.c','src/ps4/update_clien
            'src/diag_log.c', 'src/usb_module.c', 'src/ps4/copy_file.c', 'src/ps4/usb_ps4.c', 'src/direct_download.c', 'src/ps4/usb_download.c', 'src/ps4/console_render.c', 'src/ps4/screen.c', 'src/ps4/exit.c', 'src/ps4/lifecycle.c', 'src/ps4/main.c','src/ps4/process_access.c','third_party/libjbc/jailbreak.c','third_party/libjbc/kernelrw.c']
 TITLE_ID = re.search(r'^#define PSMTP_TITLE_ID "([^"]+)"$',
                      (ROOT/'include/psmtp/version.h').read_text(),re.MULTILINE).group(1)
-CONTENT_ID = 'IV0000-'+TITLE_ID+'_00-NUEEXMTP00000000'
+CONTENT_ID = 'IV0000-'+TITLE_ID+'_00-PSMTPREN00000000'
 RELEASE = re.search(r'^#define PSMTP_VERSION "([^"]+)"$',
                     (ROOT/'include/psmtp/version.h').read_text(), re.MULTILINE).group(1)
 SOURCES.append('src/lan_spake.c')
@@ -154,7 +154,7 @@ def main():
               'live_transfer_speed':True,'recent_window_eta':True,'direct_pkg_install':True,'phone_pkg_staging':True,'phone_install_modes':['fast','phone-direct'],'phone_install_default':'fast','optional_phone_installer_transport':'loopback-http','direct_phone_staging_copy':False,'phone_direct_boost_chunk_bytes':1048576,'phone_direct_compat_chunk_bytes':262144,'phone_direct_compat_queue_slots':2,'phone_direct_boost_queue_slots':4,'phone_direct_source_readers':1,'phone_direct_max_pipeline_buffer_bytes':16777216,'phone_direct_boost_uses_saved_setting':True,'phone_direct_large_rejection_fallback':'before-data-only','direct_phone_external_server_required':False,'direct_phone_network_apis_optional':True,'installer_loopback_only':False,'installer_network_required':False,'installer_transport':'native-storage','saved_pkg_retained':False,'phone_install_copy_cleanup_after_success':True,'phone_install_copy_cleanup_after_failure':True,'persistent_paste_slot':True,'non_pkg_properties_only':True,'mtp_session_reopen_recovery':True,'quick_copy_verification':True,'live_directory_refresh':True,'new_folder':True,'settings_disabled':True,'installer_source_preserved':True,
               'rename': True, 'background_metadata_previews': True, 'controller_toolbar': True, 'cached_cpu_rendering': True,
               'device_connection_chimes': True, 'discovery_phone_names': True, 'automatic_device_watch': True, 'device_poll_ms': 100, 'retained_phone_session': True, 'loading_delay_ms': 180,
-              'process_filesystem_access': True, 'access_profile': 'HEN syscall 11 / runtime process checks / original Unix identity with libjbc Sony capacity credentials', 'capacity_unknown_policy': 'checked-io', 'cross_firmware_hardware_verified': False, 'libjbc_commit': '835fe016ff0ae5dd89b9249f39cc0fe093fd07dd', 'mtp_tests_enabled': True, 'interactive_browser_enabled': True, 'verified_copy_enabled': True, 'copy_private_directory': True, 'copy_descriptor_checks': True, 'copy_absolute_open': True, 'clipboard_operations': True, 'phone_to_native_paste': True, 'native_copy_move_delete': True, 'phone_delete': True, 'direct_usb_probe': True, 'device_drawer': True, 'mounted_usb_browsing': True, 'internal_browsing': True, 'modern_explorer_ui': True, 'outline_font': 'Noto Sans Light OFL', 'recursive_folder_copy': True, 'folder_shared_reserve': False, 'copy_staging_directory': '/data/psmtp/copies', 'copy_readable_output': True, 'copy_native_stat_abi': True, 'copy_allocated_capacity': False, 'usbd_review_sha256':'9cc9d4b4021b66dab5c09ada373cdd042d68e23b5de1ca515d50b82abec28bff', 'sdk': str(sdk),
+              'process_filesystem_access': True, 'access_profile': 'HEN syscall 11 / runtime process checks / original Unix identity with libjbc Sony capacity credentials', 'capacity_unknown_policy': 'checked-io', 'cross_firmware_hardware_verified': False, 'libjbc_commit': '835fe016ff0ae5dd89b9249f39cc0fe093fd07dd', 'mtp_tests_enabled': True, 'interactive_browser_enabled': True, 'verified_copy_enabled': True, 'copy_private_directory': True, 'copy_descriptor_checks': True, 'copy_absolute_open': True, 'clipboard_operations': True, 'phone_to_native_paste': True, 'native_copy_move_delete': True, 'phone_delete': True, 'direct_usb_probe': True, 'device_drawer': True, 'mounted_usb_browsing': True, 'internal_browsing': True, 'modern_explorer_ui': True, 'outline_font': 'Noto Sans Light OFL', 'recursive_folder_copy': True, 'folder_shared_reserve': False, 'copy_staging_directory': '/data/psmtp-next/copies', 'copy_readable_output': True, 'copy_native_stat_abi': True, 'copy_allocated_capacity': False, 'usbd_review_sha256':'9cc9d4b4021b66dab5c09ada373cdd042d68e23b5de1ca515d50b82abec28bff', 'sdk': str(sdk),
               'sdk_files_sha256': {p: sha(sdk/p) for p in ['include/orbis/Usbd.h', 'include/orbis/_types/libusb.h',
                   'include/orbis/libkernel.h', 'include/orbis/AudioOut.h', 'include/orbis/_types/audio_out.h', 'include/orbis/VideoOut.h', 'include/orbis/GnmDriver.h', 'include/orbis/Pad.h',
                   'include/orbis/UserService.h', 'include/orbis/AppInstUtil.h', 'include/orbis/_types/appinst_util.h', 'include/orbis/Sysmodule.h', 'include/orbis/SystemService.h', 'include/orbis/_types/sysmodule.h',
@@ -197,7 +197,7 @@ def main():
     report['native_ime_dialog'] = True
     report['retain_staged_phone_pkg_on_early_close'] = True
     report['persistent_preferences'] = True
-    report['preferences_path'] = '/data/psmtp/preferences.cfg'
+    report['preferences_path'] = '/data/psmtp-next/preferences.cfg'
     report['phone_stream_default_read_bytes'] = 262144
     report['phone_stream_boost_read_bytes'] = 1048576
     report['compiler_version'] = run('compiler version',cc+['--version']).strip()
@@ -335,7 +335,7 @@ def package(sdk, output, run, report, archive_notices):
         'APP_TYPE': ('Integer',4,'1'), 'APP_VER': ('Utf8',8,package_version()),
         'ATTRIBUTE': ('Integer',4,str(COMMON_DIALOG_ATTRIBUTE)), 'CATEGORY': ('Utf8',4,'gd'),
         'CONTENT_ID': ('Utf8',48,CONTENT_ID), 'DOWNLOAD_DATA_SIZE': ('Integer',4,'0'),
-        'SYSTEM_VER': ('Integer',4,'0'), 'TITLE': ('Utf8',128,'PS MTP Explorer'),
+        'SYSTEM_VER': ('Integer',4,'0'), 'TITLE': ('Utf8',128,'PS MTP Explorer Next'),
         'TITLE_ID': ('Utf8',12,TITLE_ID), 'VERSION': ('Utf8',8,package_version())}
     for key,(kind,cap,value) in fields.items():
         run('SFO '+key,[pkgtool,'sfo_setentry',sfo,key,'--type',kind,'--maxsize',str(cap),'--value',value])

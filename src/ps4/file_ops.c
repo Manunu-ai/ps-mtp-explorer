@@ -21,6 +21,7 @@
 #include "psmtp/pkg.h"
 #include "psmtp/direct_download.h"
 #include "psmtp/log_paths.h"
+#include "psmtp/copy_paths.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,9 +68,9 @@ static int ops_app_log(const char *path) {
 }
 static int ops_write_area(const char *path,int removing) {
     if(ops_below(path,"/data")) {
-        if(removing && (!strcmp(path,"/data") || !strcmp(path,"/data/psmtp"))) return 0;
-        if(ops_below(path,"/data/psmtp") && !ops_below(path,"/data/psmtp/copies") && !ops_below(path,PSMTP_DOWNLOAD_DIRECTORY)) return 0;
-        if(removing && (!strcmp(path,"/data/psmtp/copies") || !strcmp(path,PSMTP_DOWNLOAD_DIRECTORY))) return 0;
+        if(removing && (!strcmp(path,"/data") || !strcmp(path,PSMTP_LOG_DIRECTORY))) return 0;
+        if(ops_below(path,PSMTP_LOG_DIRECTORY) && !ops_below(path,PSMTP_COPY_DIRECTORY) && !ops_below(path,PSMTP_DOWNLOAD_DIRECTORY)) return 0;
+        if(removing && (!strcmp(path,PSMTP_COPY_DIRECTORY) || !strcmp(path,PSMTP_DOWNLOAD_DIRECTORY))) return 0;
         return 1;
     }
     if(strlen(path)>=9 && !strncmp(path,"/mnt/usb",8) && path[8]>='0' && path[8]<='7' && (!path[9] || path[9]=='/')) return !removing || path[9];

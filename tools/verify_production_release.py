@@ -40,7 +40,7 @@ assert names == set(PACKAGE_FILES) | {'sce_sys/keystone'}, names
 sfo = read_sfo(payload/'sce_sys/param.sfo')
 dialog_controls = validate_dialog_controls(sfo)
 assert sfo['TITLE_ID'] == TITLE_ID
-assert sfo['CONTENT_ID'] == CONTENT_ID and sfo['TITLE'] == 'PS MTP Explorer'
+assert sfo['CONTENT_ID'] == CONTENT_ID and sfo['TITLE'] == 'PS MTP Explorer Next'
 assert sfo['APP_VER'] == sfo['VERSION'] == package_version()
 assert report['release'] == RELEASE and sfo['APP_VER'] == package_version()
 _, _, sections = headers_and_sections(base/'psmtp.elf')
@@ -50,7 +50,7 @@ patterns = [rb'stage=', rb'(?i)[a-z]:[\\/]Users[\\/]', rb'(?i)/(?:Users|home)/',
             rb'EXPERIMENTAL USB ABI', rb'PSMTP_(?:TEST_|PS4_EXIT_TEST_ONLY|PS4_DISCOVERY_ONLY)',
             rb'AddressSanitizer', rb'UndefinedBehaviorSanitizer', rb'HOST PREVIEW', rb'QA phone', rb'MOCK phone']
 scanned = {}
-deletable_logs = [b'/data/psmtp/psmtp-' + kind + b'.log' for kind in (b'scan', b'diag', b'shutdown')]
+deletable_logs = [b'/data/psmtp-next/psmtp-' + kind + b'.log' for kind in (b'scan', b'diag', b'shutdown')]
 for name in PACKAGE_FILES:
     path = payload/name
     data = path.read_bytes()
