@@ -44,6 +44,7 @@
 #include "psmtp/keyboard.h"
 #include "psmtp/ui_format.h"
 #include "package_install.h"
+#include "remote_urls.h"
 #include "work.h"
 #include "download.h"
 #include "update_client.h"
@@ -135,6 +136,8 @@ static void multi_toggle(void);
 static void batch_action(size_t);
 static void multi_end(void){app.multi_mode=0;app.marked_count=0;}
 static void notice_dialog(const char *,const char *);
+static int install_from_url(void);
+static int ime_pump(void *);
 static void usb_receiver_tick(uint64_t);
 static int accessory_owns_usb(void){
     /* Keep USB exclusive until an accessory worker has been joined. */
@@ -434,13 +437,16 @@ static int copy_progress(void *v,enum mtp_copy_phase phase,uint64_t done,uint64_
     if(ui->live && psmtp_work_pause_requested(app.work))return 0;
     buttons=read_buttons();
     int cancel=psmtp_screen_error() || (buttons&(ORBIS_PAD_BUTTON_CIRCLE|ORBIS_PAD_BUTTON_OPTIONS));
+    int handoff=ui->live && ui->panel.view==PSMTP_VIEW_INSTALL_PROGRESS && ui->panel.install_can_background && (buttons&ORBIS_PAD_BUTTON_SQUARE);
+    if(handoff && app.work)psmtp_work_request_handoff(app.work);
     if(cancel && !ui->live)return 1;
     if((buttons&ORBIS_PAD_BUTTON_CROSS) && ui->panel.view!=PSMTP_VIEW_INSTALL_PROGRESS) app.progress_hidden=!app.progress_hidden;
     now=psmtp_monotonic_time(&ts)?ui->drawn+100:(uint64_t)ts.tv_sec*1000+(uint64_t)ts.tv_nsec/1000000;
-    if(progress_due(ui,(int)phase,done,total,now,buttons,cancel)) {
+    if(handoff || progress_due(ui,(int)phase,done,total,now,buttons,cancel)) {
         progress_values(ui,(int)phase,done,total,now,buttons,cancel);
         const char *message=phase==MTP_COPY_LOCAL?"Verifying...":phase==MTP_COPY_PREPARE?"Preparing operation; Circle cancels.":"Copying selected items; Circle cancels.";
-        if(ui->panel.view==PSMTP_VIEW_INSTALL_PROGRESS)message="Keep PSMTP open while installing.";
+        if(ui->panel.view==PSMTP_VIEW_INSTALL_PROGRESS)message=ui->panel.install_can_background?"Square sends to PS4 Downloads. Circle cancels.":"Keep PSMTP open while installing.";
+        if(handoff || (ui->live && psmtp_work_handoff_requested(app.work)))message="Sending to PS4 Downloads...";
         draw_progress(ui,now,ui->cancelling || cancel?"Cancelling; waiting for the current operation...":message);
         ui->drawn=now;
     }
@@ -932,6 +938,7 @@ static void explorer_menu(int settings) {
                     fprintf(app.stream,"stage=settings speed-boost=%d applies=next-transfer persistence=file initial-default=off\n",enabled);continue;}
                 if(app.multi_mode){if(!app.marked_count)continue;batch_action(menu.index);break;}
                 if(menu.index==PSMTP_MENU_EXIT){app.exit_requested=1;break;}
+                if(menu.index==PSMTP_MENU_REMOTE_URL){(void)install_from_url();break;}
                 if(menu.index==PSMTP_MENU_NEW_FOLDER){new_folder();break;}
                 if(menu.index==PSMTP_MENU_PASTE){if(!paste_available())continue;file_action(2);break;}
                 if(menu.index==PSMTP_MENU_RENAME){if(!rename_available())continue;rename_selection();break;}
@@ -1106,6 +1113,9 @@ static void notice_dialog(const char *title,const char *text){
 }
 typedef struct {
     int step,cancel,previous_rc,cleanup_rc,direct,preferred_direct;psmtp_install_session **session;
+    int remote,handoff_enabled,handed_off,http_status;
+    const char *url,*display_name;
+    uint8_t probe_header[0x440];uint64_t probe_size;
     const psmtp_op_ref *source;mtp_client *client;psmtp_pkg_info *info;psmtp_install_report *report;
     psmtp_install_plan *plan;
 } install_work;
@@ -1118,15 +1128,33 @@ static int install_background(void *v,psmtp_work *w){
         if(!rc && t->plan)(void)psmtp_install_describe_plan(*t->session,t->preferred_direct,t->plan,psmtp_work_log(w));
         return rc;
     }
+    if(t->step==4){
+        t->report->failure.step=PSMTP_INSTALL_INSPECT;
+        rc=psmtp_http_probe_pkg(t->url,w,t->probe_header,&t->probe_size,&t->http_status,psmtp_work_log(w));
+        if(rc)return rc;
+        rc=psmtp_install_prepare_remote(t->session,t->url,t->display_name,t->probe_header,t->probe_size,t->info,psmtp_work_log(w));
+        if(!rc && t->plan)(void)psmtp_install_describe_plan(*t->session,0,t->plan,psmtp_work_log(w));
+        return rc;
+    }
     if(t->step==1){rc=psmtp_install_stage(t->session,1,psmtp_work_progress,w);if(rc)psmtp_install_get_failure(*t->session,rc,&t->report->failure);return rc;}
     if(t->step==2){
         if(t->direct){rc=psmtp_install_phone_direct(*t->session,psmtp_work_source_state,w);if(rc){psmtp_install_get_failure(*t->session,rc,&t->report->failure);return rc;}}
         rc=psmtp_install_begin(*t->session,1);
         if(rc){psmtp_install_get_failure(*t->session,rc,&t->report->failure);return rc;}
-        /* Keep ownership until terminal progress, as in 1.01. Native calls
-         * stay on the worker so the UI can still process cancel/OS close. */
+        if(t->remote){
+            rc=psmtp_install_handoff_remote(t->session,t->report);
+            if(!rc)t->handed_off=1;
+            else psmtp_install_get_failure(*t->session,rc,&t->report->failure);
+            return rc;
+        }
+        /* Keep ownership until terminal progress, unless handed off to native BGFT. */
         for(;;){
             if(psmtp_work_cancelled(w))return MTP_CANCELLED;
+            if(t->handoff_enabled && psmtp_work_handoff_requested(w) && psmtp_install_can_handoff(*t->session)){
+                rc=psmtp_install_handoff(t->session,t->report);
+                if(!rc){t->handed_off=1;return 0;}
+                psmtp_install_get_failure(*t->session,rc,&t->report->failure);return rc;
+            }
             rc=psmtp_install_poll(*t->session,t->report);
             if(rc){psmtp_install_get_failure(*t->session,rc,&t->report->failure);return rc;}
             psmtp_work_install_progress(w,t->report);
@@ -1178,11 +1206,14 @@ run_install:
     }
     /* Transfers have finished. Keep the installation screen and session
      * owned here until native completion, failure or explicit cancellation. */
+    task.handoff_enabled=(source.location.kind!=PSMTP_LOCATION_PHONE);
     app.progress_hidden=0;ui.panel.view=PSMTP_VIEW_INSTALL_PROGRESS;ui.panel.copy_mode=2;
     ui.panel.phase=MTP_COPY_RECEIVE;ui.panel.total=ui.panel.done=0;
     ui.panel.install_percent=ui.panel.install_known=ui.panel.install_preparing=0;
+    ui.panel.install_can_background=task.handoff_enabled && !task.direct;
     task.step=2;rc=background_call(&ui,install_background,&task,NULL,copy_progress,1);
-    if(!rc && !report.complete)rc=MTP_STATE;
+    ui.panel.install_can_background=0;
+    if(!rc && !report.complete && !report.background)rc=MTP_STATE;
     pre_owned=(rc!=0 && task.direct && !psmtp_install_is_owned(session) && !report.native_error && rc!=MTP_CANCELLED && rc!=MTP_NO_SPACE);
 done:
     task.step=3;task.previous_rc=rc;task.cancel=rc!=0;
@@ -1211,7 +1242,12 @@ done:
         }
     }
     if(close_rc){if(!rc && report.complete)cleanup_rc=close_rc;else rc=close_rc;}
-    if(!rc){
+    if(!rc && report.background){
+        (void)psmtp_notify("Sent to PS4 Downloads. You can close PSMTP and play.",app.stream);
+        notice_dialog("Sent to PS4 Downloads","Background installation handed off to BGFT.\nYou can close PS MTP Explorer Next and play a game.\nCheck PS4 Notifications -> Downloads for progress.");
+        strcpy(app.status,"Sent to PS4 Downloads. You can close PSMTP and play.");
+    }
+    else if(!rc){
         notice_dialog("Installation successful","PKG installed successfully.");
         strcpy(app.status,"Package installed successfully.");
     }
@@ -1224,6 +1260,100 @@ done:
         strcpy(app.status,"Installation failed. Source PKG preserved; check PS4 Notifications.");
     }
     fprintf(app.stream,"stage=install-selection status=%d native=0x%08x original-source-removed=0 cleanup-warning=%d\n",rc,report.native_error,cleanup_rc);app.copying=0;copy_checkpoint();(void)psmtp_screen_buttons();return rc;
+}
+static int install_from_url(void){
+    char recent[PSMTP_REMOTE_URL_HISTORY][PSMTP_REMOTE_URL_MAX];
+    char url[PSMTP_REMOTE_URL_MAX],display_name[256],ime_error[128]="",err_text[384];
+    size_t recent_count=0;
+    psmtp_pkg_info info={0};psmtp_install_plan plan={0};psmtp_install_session *session=NULL;psmtp_install_report report={0};
+    copy_ui ui={0};install_work task={0};uint32_t buttons;
+    int rc=0,close_rc=0;
+    preview_quiet();
+    (void)psmtp_remote_urls_load(recent,&recent_count,app.stream);
+    if(recent_count)psmtp_remote_url_prefix(recent[0],url,sizeof(url));
+    else snprintf(url,sizeof(url),"http://");
+    app.preview_pause=1;
+    (void)psmtp_screen_buttons();
+    while(psmtp_screen_buttons_down()&(ORBIS_PAD_BUTTON_CROSS|ORBIS_PAD_BUTTON_CIRCLE|ORBIS_PAD_BUTTON_OPTIONS|ORBIS_PAD_BUTTON_TRIANGLE)){
+        if(ime_pump(ime_error)){app.preview_pause=0;return MTP_CANCELLED;}
+        sceKernelUsleep(16000);
+    }
+    for(;;){
+        rc=psmtp_ime_text(ime_error[0]?ime_error:"Enter HTTP PKG URL (phone/PC LAN)",url,sizeof(url),ime_pump,ime_error,app.stream);
+        if(psmtp_ime_busy())psmtp_ps4_exit(1,app.file);
+        if(rc){app.preview_pause=0;return rc;}
+        if(!psmtp_remote_url_valid(url)){strcpy(ime_error,"Use http://IP:port/file.pkg (no spaces)");continue;}
+        break;
+    }
+    app.preview_pause=0;
+    psmtp_remote_url_name(url,display_name,sizeof(display_name));
+    app.copying=1;app.progress_hidden=0;
+    task.session=&session;task.remote=1;task.url=url;task.display_name=display_name;
+    task.info=&info;task.report=&report;task.plan=&plan;task.step=4;
+    ui.panel.name=display_name;ui.panel.view=PSMTP_VIEW_TRANSFERS;
+    rc=background_call(&ui,install_background,&task,NULL,copy_progress,1);
+    if(rc)goto done;
+    ui.panel.view=PSMTP_VIEW_INSTALL_CONFIRM;
+    ui.panel.action=6;
+    ui.panel.name=display_name;
+    ui.panel.source_total=info.size;
+    ui.panel.destination=url;
+    ui.panel.notice_text=info.content_id;
+    ui.panel.notice_title=!strncmp(url,"https://",8)?"https":NULL;
+    ui.panel.install_space_known=plan.space_known;
+    ui.panel.install_free_bytes=plan.free_bytes;
+    ui.panel.install_required_direct=plan.required_direct;
+    ui.panel.install_required_fast=plan.required_direct;
+    ui.panel.install_direct_supported=0;
+    ui.panel.install_choice_direct=0;
+    (void)psmtp_screen_buttons();
+    for(;;){
+        draw_ui(&app.ring,0,"Confirm background URL installation.",1,app.scan_status,&ui.panel,NULL);
+        if(psmtp_screen_error() || !psmtp_screen_pad_ready()){rc=MTP_CANCELLED;goto done;}
+        buttons=read_buttons();
+        if(buttons&(ORBIS_PAD_BUTTON_CIRCLE|ORBIS_PAD_BUTTON_OPTIONS)){rc=MTP_CANCELLED;goto done;}
+        if(buttons&ORBIS_PAD_BUTTON_CROSS)break;
+        sceKernelUsleep(1000);
+    }
+    (void)psmtp_screen_buttons();
+    app.progress_hidden=0;ui.panel.view=PSMTP_VIEW_INSTALL_PROGRESS;ui.panel.copy_mode=2;
+    ui.panel.phase=MTP_COPY_RECEIVE;ui.panel.total=ui.panel.done=0;
+    ui.panel.install_percent=ui.panel.install_known=ui.panel.install_preparing=0;
+    ui.panel.install_can_background=0;
+    task.step=2;
+    rc=background_call(&ui,install_background,&task,NULL,copy_progress,1);
+    if(!rc && !report.background)rc=MTP_STATE;
+done:
+    task.step=3;task.previous_rc=rc;task.cancel=rc!=0;
+    close_rc=session?background_call(&ui,install_background,&task,NULL,copy_progress,0):0;
+    if(session){fprintf(app.stream,"stage=remote-install-cleanup-unavailable status=%d safe-exit=1\n",close_rc);psmtp_ps4_exit(1,app.file);}
+    if(close_rc && !rc)rc=close_rc;
+    if(!rc){
+        (void)psmtp_remote_urls_save(url,app.stream);
+        (void)psmtp_notify("Sent to PS4 Downloads. Close PSMTP to play.",app.stream);
+        notice_dialog("Sent to PS4 Downloads","Background installation started via BGFT.\nYou can close PS MTP Explorer Next and play a game.\nKeep your phone HTTP server running until it finishes.");
+        strcpy(app.status,"Remote PKG sent to PS4 Downloads.");
+    }else if(!report.native_error && rc==MTP_CANCELLED){
+        strcpy(app.status,"Remote installation cancelled.");
+    }else if(!report.native_error && rc==MTP_NO_SPACE){
+        notice_dialog("Insufficient storage space","Free space for the installed content is required.\nNo extra PKG copy is created.");
+        strcpy(app.status,"Not enough PS4 storage for installation.");
+    }else if(!report.native_error && (rc==MTP_IO || rc==MTP_NO_INTERNET || rc==MTP_TIMEOUT || rc==MTP_RESPONSE)){
+        snprintf(err_text,sizeof(err_text),"Could not read PKG from URL (status %d, HTTP %d).\nCheck hotspot Wi-Fi, IP/port, and phone HTTP server.\nUse plain http:// on local LAN.",rc,task.http_status);
+        notice_dialog("Remote URL unreachable",err_text);
+        strcpy(app.status,"Could not reach remote PKG URL.");
+    }else if(!report.native_error && rc==MTP_VERIFY){
+        notice_dialog("Invalid remote package","The URL did not return a valid PS4 PKG header\nor Content-Range / Content-Length size.");
+        strcpy(app.status,"Remote URL is not a valid PKG.");
+    }else {
+        report.failure.app_error=rc;report.failure.native_error=report.native_error;
+        psmtp_install_failure_text(&report.failure,err_text,sizeof(err_text));
+        notice_dialog(psmtp_install_failure_title(&report.failure),err_text);
+        strcpy(app.status,"Remote installation failed. Check PS4 Notifications.");
+    }
+    fprintf(app.stream,"stage=remote-install-end status=%d http=%d native=0x%08x\n",rc,task.http_status,report.native_error);
+    app.copying=0;copy_checkpoint();(void)psmtp_screen_buttons();
+    return rc;
 }
 static int ime_pump(void *unused){
     psmtp_console_selection background={0};const char *error=unused;

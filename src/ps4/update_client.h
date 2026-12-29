@@ -14,4 +14,9 @@ int psmtp_https_open_link(psmtp_https_stream **, const psmtp_download_link *, ps
 int psmtp_https_http_status(const psmtp_https_stream *);
 int psmtp_https_read(psmtp_https_stream *, void *, size_t, size_t *);
 int psmtp_https_close(psmtp_https_stream *);
+/* Probes the first 0x440 bytes of a plain http:// or https:// PKG URL using
+ * Range: bytes=0-1087 (or stops early on 200 OK). Returns total size in bytes. */
+int psmtp_http_probe_pkg(const char *url, psmtp_work *work,
+                         uint8_t header[0x440], uint64_t *total_size,
+                         int *http_status, FILE *log);
 #endif

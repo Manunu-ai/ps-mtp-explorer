@@ -26,7 +26,7 @@
 struct psmtp_work {
     OrbisPthread thread;int started,done,cancel,result;
     psmtp_sync gate,mailbox,log_writer;OrbisPthread primary,io_thread;
-    int pause_requested,shutdown_requested,paused,error,separate_owner,cancel_between_requests;
+    int pause_requested,shutdown_requested,paused,error,separate_owner,cancel_between_requests,handoff;
     unsigned system_epoch,flush_epoch,flushed_epoch,resume_epoch,validated_epoch,transport_epoch;
     uint64_t pause_started,pause_total,last_checkpoint;
     int (*flush)(void *),(*validate)(void *);void *io_user;
@@ -149,6 +149,8 @@ FILE *psmtp_work_log(psmtp_work *w){return w->log;}
 int psmtp_work_cancelled(psmtp_work *w){return __atomic_load_n(&w->cancel,__ATOMIC_ACQUIRE) || __atomic_load_n(&w->shutdown_requested,__ATOMIC_ACQUIRE) || __atomic_load_n(&w->error,__ATOMIC_ACQUIRE) || psmtp_lifecycle_requested();}
 int psmtp_work_source_state(void *user,int *pause,unsigned *epoch){psmtp_work *w=user;int cancelled=psmtp_work_cancelled(w);if(psmtp_sync_lock(&w->gate))return MTP_IO;*pause=w->pause_requested;*epoch=w->resume_epoch;psmtp_sync_unlock(&w->gate);return cancelled?MTP_CANCELLED:0;}
 void psmtp_work_cancel(psmtp_work *w){if(w){__atomic_store_n(&w->cancel,1,__ATOMIC_RELEASE);psmtp_sync_notify(&w->gate);}}
+void psmtp_work_request_handoff(psmtp_work *w){if(w){__atomic_store_n(&w->handoff,1,__ATOMIC_RELEASE);psmtp_sync_notify(&w->gate);}}
+int psmtp_work_handoff_requested(psmtp_work *w){return w && __atomic_load_n(&w->handoff,__ATOMIC_ACQUIRE);}
 void psmtp_work_shutdown(psmtp_work *w){if(w){__atomic_store_n(&w->shutdown_requested,1,__ATOMIC_RELEASE);__atomic_store_n(&w->cancel,1,__ATOMIC_RELEASE);psmtp_sync_wake(&w->gate);}}
 int psmtp_work_progress(void *v,enum mtp_copy_phase phase,uint64_t done,uint64_t total){
     psmtp_work *w=v;
@@ -202,7 +204,7 @@ int psmtp_work_start(psmtp_work *w,psmtp_work_fn fn,void *user,mtp_client *clien
     if(psmtp_work_pause_requested(w))++w->flush_epoch;
     __atomic_store_n(&w->paused,0,__ATOMIC_RELEASE);__atomic_store_n(&w->error,0,__ATOMIC_RELEASE);
     w->owner_priority_status=scePthreadGetprio(scePthreadSelf(),&w->owner_priority);
-    __atomic_store_n(&w->done,0,__ATOMIC_RELEASE);__atomic_store_n(&w->cancel,0,__ATOMIC_RELEASE);
+    __atomic_store_n(&w->done,0,__ATOMIC_RELEASE);__atomic_store_n(&w->cancel,0,__ATOMIC_RELEASE);__atomic_store_n(&w->handoff,0,__ATOMIC_RELEASE);
     w->started=1;rc=scePthreadCreate(&w->thread,NULL,work_entry,w,"psmtp-operation");
     if(rc){w->started=0;fprintf(w->log,"stage=operation-worker-create native=0x%08x\n",(unsigned)rc);return MTP_IO;}
     return 0;

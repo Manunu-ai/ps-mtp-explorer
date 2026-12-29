@@ -101,7 +101,8 @@ static void usb_receive_indicator(void) {
     }
 }
 static void footer(int progress,const char *status) {
-    if(progress==3)controller(78,986,1,"Cancel");
+    if(progress==4){controller(78,986,1,"Cancel");controller(244,986,UI_BTN_SQUARE,"Background");}
+    else if(progress==3)controller(78,986,1,"Cancel");
     else if(progress) {controller(78,986,0,progress==2?"Show":"Hide");controller(244,986,1,"Cancel");}
     else {
         int multi=panel && panel->multi_mode;
@@ -282,15 +283,15 @@ static void explorer(const char *status) {
     if(panel && panel->detail_override) details(panel->detail_override);else if(get_item(selected,&item)) details(&item);else {ui_box(1516,166,360,264,1,RGB(31,29,30),RGB(44,40,42),1);ui_art(UI_FOLDER,1600,235,192,156,0);ui_text(1532,446,31,344,"Nothing selected",MUTED);}footer(panel && panel->transfer_active?2:0,status);
 }
 static void menu_overlay(void) {
-    static const char *const context[]={"Open","New Folder","Copy","Move","Paste","Rename","Delete","Properties","Extract","Compress","Exit PSMTP"};static const int icons[]={UI_FOLDER,UI_FOLDER,UI_COPY,UI_MOVE,UI_COPY,UI_RENAME,UI_DELETE,UI_INFO,UI_FOLDER,UI_DOCUMENT,UI_SETTINGS};
+    static const char *const context[]={"Open","New Folder","Copy","Move","Paste","Rename","Delete","Properties","Extract","Compress","Install from URL","Exit PSMTP"};static const int icons[]={UI_FOLDER,UI_FOLDER,UI_COPY,UI_MOVE,UI_COPY,UI_RENAME,UI_DELETE,UI_INFO,UI_FOLDER,UI_DOCUMENT,UI_PHONE,UI_SETTINGS};
     static const char *const batch[]={"Copy selected","Move selected","Delete selected","Compress"};
     static const int batch_icons[]={UI_COPY,UI_MOVE,UI_DELETE,UI_DOCUMENT};
     int multi=panel && panel->multi_mode;
-    size_t i,count=multi?PSMTP_BATCH_COUNT:PSMTP_MENU_COUNT;int x=630,y=178,w=390,step=58,h=83+(int)count*step;
+    size_t i,count=multi?PSMTP_BATCH_COUNT:PSMTP_MENU_COUNT;int x=620,y=142,w=410,step=58,h=83+(int)count*step;
     ui_shadow(x,y,w,h,10);ui_box(x,y,w,h,10,0xe1100f12u,RGB(60,56,62),2);ui_text(x+34,y+22,28,w-68,multi?"Selected items":"Options",WHITE);ui_rect(x+26,y+70,w-54,1,LINE);
     for(i=0;i<count;++i) {
         size_t item=i;
-        int yy=y+83+(int)i*step,enabled=multi?panel->marked_count!=0:item==PSMTP_MENU_EXIT || (item==PSMTP_MENU_RENAME?panel && panel->rename_allowed:item==PSMTP_MENU_NEW_FOLDER?panel && panel->can_create:item==PSMTP_MENU_PASTE?panel && panel->can_paste:item==PSMTP_MENU_EXTRACT?panel && panel->can_extract:panel && panel->can_select);int selected=panel && panel->index==i;uint32_t c=!enabled?RGB(108,103,109):selected?RGB(38,33,38):WHITE;
+        int yy=y+83+(int)i*step,enabled=multi?panel->marked_count!=0:item==PSMTP_MENU_EXIT || item==PSMTP_MENU_REMOTE_URL || (item==PSMTP_MENU_RENAME?panel && panel->rename_allowed:item==PSMTP_MENU_NEW_FOLDER?panel && panel->can_create:item==PSMTP_MENU_PASTE?panel && panel->can_paste:item==PSMTP_MENU_EXTRACT?panel && panel->can_extract:panel && panel->can_select);int selected=panel && panel->index==i;uint32_t c=!enabled?RGB(108,103,109):selected?RGB(38,33,38):WHITE;
         if(selected) {ui_box(x+3,yy-8,w-6,61,10,0,0x26ffffffu,4);ui_box(x+7,yy-4,w-14,53,7,RGB(218,213,219),WHITE,2);}
         ui_art(multi?batch_icons[item]:icons[item],x+36,yy+10,31,33,c);
         ui_text(x+104,yy+10,27,w-120,multi?batch[item]:context[item],c);if(i+1<count) ui_rect(x+26,yy+53,w-54,1,LINE);
@@ -317,7 +318,7 @@ static void transfer_static(void){
     }
     ui_box(650,527,563,22,5,RGB(57,53,61),RGB(66,61,69),1);
     ui_box(1140,612,144,50,7,RGB(49,45,50),RGB(77,70,80),2);ui_center(1140,620,26,144,"Cancel",WHITE);
-    ui_rect(0,951,1920,129,RGB(21,18,19));footer(panel->view==PSMTP_VIEW_INSTALL_PROGRESS?3:1,panel->view==PSMTP_VIEW_INSTALL_PROGRESS?"Keep PSMTP open and the source connected. Circle stops this installation.":panel->display_items?"":"Circle cancels at a completed operation. Keep both devices connected.");
+    ui_rect(0,951,1920,129,RGB(21,18,19));footer(panel->view==PSMTP_VIEW_INSTALL_PROGRESS?(panel->install_can_background?4:3):1,panel->view==PSMTP_VIEW_INSTALL_PROGRESS?(panel->install_can_background?"Square sends to PS4 Downloads so you can close PSMTP and play. Circle stops.":"Keep PSMTP open and the source connected. Circle stops this installation."):panel->display_items?"":"Circle cancels at a completed operation. Keep both devices connected.");
 }
 static void transfer_dynamic(void){
     char size[64],total[64],progress[192],pct[24];unsigned p;
@@ -361,10 +362,11 @@ static void transfer_overlay(void){transfer_static();transfer_dynamic();}
 static void install_confirmation(void){
     char size[64],free_txt[64],direct_txt[64],fast_txt[64],saved_txt[64],line[192];
     int from_phone=(panel->action==3 || panel->action==5);
+    int remote=(panel->action==6);
     int direct=(panel->action==5 || panel->install_choice_direct);
     bytes_text(size,sizeof(size),panel->source_total);
     ui_shadow(515,230,890,600,12);ui_box(515,230,890,600,12,PANEL,LINE,2);
-    ui_text(557,260,31,806,"Install this package?",WHITE);
+    ui_text(557,260,31,806,remote?"Install from URL in background?":"Install this package?",WHITE);
     text_lines(557,316,27,806,2,panel->name,WHITE);
     ui_text(557,402,24,220,size,MUTED);
     ui_text(780,404,21,580,panel->notice_text?panel->notice_text:"",MUTED);
@@ -390,10 +392,16 @@ static void install_confirmation(void){
         ui_text(580,578,21,760,line,fast_low?UI_GOLD:!direct?WHITE:MUTED);
     }else{
         int low=panel->install_space_known && panel->install_free_bytes<panel->install_required_direct;
-        snprintf(line,sizeof(line),"Required space: %s",direct_txt);
+        snprintf(line,sizeof(line),"Required space: %s%s",direct_txt,remote?"   (0 extra copy)":"");
         ui_text(580,552,22,760,line,low?UI_GOLD:WHITE);
     }
-    if(direct && from_phone){
+    if(remote){
+        ui_text(557,636,22,806,"Background (BGFT): close PSMTP and play once started.",WHITE);
+        if(panel->notice_title && !strcmp(panel->notice_title,"https"))
+            ui_text(557,672,21,806,"Tip: plain http:// on local LAN/hotspot works best with BGFT.",UI_GOLD);
+        else
+            ui_text(557,672,21,806,"Keep the phone HTTP server running until PS4 finishes.",MUTED);
+    }else if(direct && from_phone){
         ui_text(557,636,22,806,"Direct mode: installs from phone without extra PKG copy.",WHITE);
         ui_text(557,672,21,806,"Keep PSMTP open and phone unlocked/connected.",MUTED);
     }else if(from_phone){
@@ -402,10 +410,13 @@ static void install_confirmation(void){
         else
             ui_text(557,636,22,806,"Fast mode: copies PKG to /data first, then installs it.",WHITE);
         ui_text(557,672,21,806,"Saved copy stays until installation finishes.",MUTED);
-    }else ui_text(557,650,23,806,"The source PKG stays on your device.",MUTED);
-    ui_box(1063,750,300,51,7,RGB(204,198,207),WHITE,1);ui_button(UI_BTN_CROSS,1095,760,28,RGB(34,29,34));ui_center(1137,758,26,200,"Install",RGB(34,29,34));
+    }else{
+        ui_text(557,636,22,806,"The source PKG stays on your device.",WHITE);
+        ui_text(557,672,21,806,"Tip: press Square while installing to send to PS4 Downloads.",MUTED);
+    }
+    ui_box(1063,750,300,51,7,RGB(204,198,207),WHITE,1);ui_button(UI_BTN_CROSS,1095,760,28,RGB(34,29,34));ui_center(1137,758,26,200,remote?"Start BGFT":"Install",RGB(34,29,34));
     control_hint(562,760,24,470,panel->install_direct_supported?"Square  Mode    Circle  Cancel":"Circle  Cancel",WHITE);
-    ui_rect(0,951,1920,129,RGB(21,18,19));controller(78,986,0,"Install");controller(290,986,1,"Cancel");
+    ui_rect(0,951,1920,129,RGB(21,18,19));controller(78,986,0,remote?"Start BGFT":"Install");controller(290,986,1,"Cancel");
     if(panel->install_direct_supported)controller(500,986,UI_BTN_SQUARE,direct?"Switch to Fast":"Switch to Direct");
 }
 static void review_overlay(int operation) {

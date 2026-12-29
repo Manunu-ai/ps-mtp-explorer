@@ -16,6 +16,8 @@
 typedef struct psmtp_install_session psmtp_install_session;
 typedef struct {uint64_t done,total;int task,complete,source_error,background;uint32_t native_error;unsigned requests;int percent,progress_known,preparing,copy_percent;psmtp_install_failure failure;} psmtp_install_report;
 int psmtp_install_prepare(psmtp_install_session **,const psmtp_op_ref *,mtp_client *,psmtp_pkg_info *,FILE *);
+int psmtp_install_prepare_remote(psmtp_install_session **,const char *url,const char *display_name,
+    const uint8_t header[0x440],uint64_t total_size,psmtp_pkg_info *,FILE *);
 int psmtp_install_prepare_stream(psmtp_install_session **,const char *,const psmtp_phone_source *,
     void (*retain)(void *),void (*release)(void *),FILE *);
 /* Confirmed phone copy and fast size/sample validation replace the session with a local
@@ -36,6 +38,8 @@ typedef struct {
     uint64_t required_fast;
 } psmtp_install_plan;
 int psmtp_install_can_phone_direct(const psmtp_install_session *);
+int psmtp_install_can_handoff(const psmtp_install_session *);
+int psmtp_install_is_remote(const psmtp_install_session *);
 int psmtp_install_is_owned(const psmtp_install_session *);
 int psmtp_install_describe_plan(const psmtp_install_session *,int preferred_direct,psmtp_install_plan *,FILE *);
 /* Opt-in phone source; no network/staging is started until confirmed begin. */
@@ -45,6 +49,7 @@ int psmtp_install_close_session(psmtp_install_session **,int,uint32_t *);
 /* Transfer ownership to native BGFT after a successful StartTask. The source
  * stays available until completion; process closure never cancels handed-off tasks. */
 int psmtp_install_handoff(psmtp_install_session **,psmtp_install_report *);
+int psmtp_install_handoff_remote(psmtp_install_session **,psmtp_install_report *);
 void psmtp_install_collect(FILE *);
 /* UI reads only after the serialized maintenance worker joins. */
 int psmtp_install_take_failure(psmtp_install_failure *);

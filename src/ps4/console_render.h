@@ -60,7 +60,7 @@ typedef struct {
     const psmtp_metadata *(*metadata)(void *,size_t);void *metadata_user;
     const char *notice_title,*notice_text;
     int toolbar_focus,sort_mode,rename_allowed,can_create,install_percent,install_known,install_preparing;const char *edit_name,*edit_error;int keyboard_shift;
-    int install_space_known,install_direct_supported,install_choice_direct;
+    int install_space_known,install_direct_supported,install_choice_direct,install_can_background;
     uint64_t install_free_bytes,install_required_direct,install_required_fast;
     const struct psmtp_viewer *viewer;
     const char (*text_rows)[256];
@@ -75,7 +75,7 @@ typedef struct {
     const char *const *archive_choices;
     const char *archive_hint;
 } psmtp_console_selection;
-enum { PSMTP_MENU_OPEN,PSMTP_MENU_NEW_FOLDER,PSMTP_MENU_COPY,PSMTP_MENU_MOVE,PSMTP_MENU_PASTE,PSMTP_MENU_RENAME,PSMTP_MENU_DELETE,PSMTP_MENU_PROPERTIES,PSMTP_MENU_EXTRACT,PSMTP_MENU_COMPRESS,PSMTP_MENU_EXIT,PSMTP_MENU_COUNT };
+enum { PSMTP_MENU_OPEN,PSMTP_MENU_NEW_FOLDER,PSMTP_MENU_COPY,PSMTP_MENU_MOVE,PSMTP_MENU_PASTE,PSMTP_MENU_RENAME,PSMTP_MENU_DELETE,PSMTP_MENU_PROPERTIES,PSMTP_MENU_EXTRACT,PSMTP_MENU_COMPRESS,PSMTP_MENU_REMOTE_URL,PSMTP_MENU_EXIT,PSMTP_MENU_COUNT };
 enum { PSMTP_BATCH_COPY,PSMTP_BATCH_MOVE,PSMTP_BATCH_DELETE,PSMTP_BATCH_COMPRESS,PSMTP_BATCH_COUNT };
 enum { PSMTP_SETTINGS_SPEED, PSMTP_SETTINGS_INSTALL, PSMTP_SETTINGS_THEME, PSMTP_SETTINGS_DOWNLOAD, PSMTP_SETTINGS_DOWNLOAD_MODE, PSMTP_SETTINGS_UPDATE, PSMTP_SETTINGS_RESET, PSMTP_SETTINGS_COUNT };
 enum { PSMTP_VIEW_HOME,PSMTP_VIEW_PHONE,PSMTP_VIEW_LOCAL,PSMTP_VIEW_TRANSFERS,PSMTP_VIEW_LOGS,PSMTP_VIEW_PICK,PSMTP_VIEW_INFO,PSMTP_VIEW_MENU,PSMTP_VIEW_LOADING,PSMTP_VIEW_OPERATION,PSMTP_VIEW_SETTINGS,PSMTP_VIEW_CONTROLS,PSMTP_VIEW_RENAME,PSMTP_VIEW_SORT,PSMTP_VIEW_NOTICE,PSMTP_VIEW_INSTALL_CONFIRM,PSMTP_VIEW_INSTALL_PROGRESS,PSMTP_VIEW_INSTALL_MODE,PSMTP_VIEW_UPDATE,PSMTP_VIEW_VIEWER,PSMTP_VIEW_MEDIA,PSMTP_VIEW_CONFIRM,PSMTP_VIEW_COMPRESS };

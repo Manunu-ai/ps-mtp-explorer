@@ -9,6 +9,7 @@
  */
 #define _GNU_SOURCE
 #include "package_install.h"
+#include "remote_urls.h"
 #include "storage_space.h"
 #include "copy_file.h"
 #include "download.h"
@@ -57,7 +58,8 @@ struct psmtp_install_session {
     psmtp_op_ref ref;mtp_client *client;mtp_copy_source phone;psmtp_pkg_source source;psmtp_pkg_info info;
     int fd,pin,stop,owned,task,complete,started,background,background_error,source_error,temporary,source_removed,copy_seen,last_percent,last_preparing,last_bytes_known,task_stopped,attempt_ended;
     psmtp_copy_file staging;
-    char url[512];FILE *log;uint32_t native_error;int install_step,base_missing;
+    char url[PSMTP_REMOTE_URL_MAX];FILE *log;uint32_t native_error;int install_step,base_missing;
+    int remote_url;uint8_t remote_header[0x440];
     int direct;psmtp_phone_server *bridge;psmtp_phone_control control;void *control_user;
     psmtp_phone_source stream;void (*release_stream)(void *);
     int direct_boost,direct_large_disabled;unsigned direct_fallbacks;size_t direct_chunk;uint64_t direct_read_calls,direct_read_bytes;
@@ -77,6 +79,7 @@ void psmtp_install_stop(void){__atomic_store_n(&installer_stopping,1,__ATOMIC_RE
 static int stopped(psmtp_install_session *s){return __atomic_load_n(&installer_stopping,__ATOMIC_ACQUIRE) || __atomic_load_n(&s->stop,__ATOMIC_ACQUIRE);}
 static int same_stat(const psmtp_native_stat *a,const psmtp_native_stat *b){return a->st_dev==b->st_dev && a->st_ino==b->st_ino && a->st_gen==b->st_gen && a->st_mode==b->st_mode && a->st_size==b->st_size && !memcmp(&a->modify_time,&b->modify_time,sizeof(a->modify_time)) && !memcmp(&a->change_time,&b->change_time,sizeof(a->change_time));}
 static int source_check(psmtp_install_session *s){
+    if(s->remote_url)return 0;
     if(s->stream.read)return s->stream.validate(s->stream.user);
     if(s->client){mtp_object_info info;uint64_t size;int rc=mtp_get_object_info(s->client,s->ref.handle,&info);if(rc)return rc;
         if(info.storage!=s->phone.info.storage || info.parent!=s->phone.info.parent || info.format!=s->phone.info.format || info.size32!=s->phone.info.size32 || strcmp(info.name,s->phone.info.name) || strcmp(info.modified,s->phone.info.modified))return MTP_VERIFY;
@@ -86,6 +89,11 @@ static int source_check(psmtp_install_session *s){
 static int source_read(void *v,uint64_t offset,uint8_t *bytes,size_t length){
     psmtp_install_session *s=v;size_t done=0;int rc=0;
     if(offset>s->source.size || length>s->source.size-offset)return MTP_LIMIT;
+    if(s->remote_url){
+        if(offset>sizeof(s->remote_header) || length>sizeof(s->remote_header)-offset)return MTP_LIMIT;
+        memcpy(bytes,s->remote_header+(size_t)offset,length);
+        return 0;
+    }
     if(s->client){while(done<length){int boosted=s->direct && !s->direct_large_disabled;size_t got=0,n=length-done,limit=s->direct?s->direct_chunk:MTP_COPY_CHUNK;if(stopped(s))return MTP_CANCELLED;if(n>limit)n=limit;
             if(boosted){rc=mtp_get_partial_buffered(s->client,s->ref.handle,offset+done,n,s->phone.extended,bytes+done,&got);++s->direct_read_calls;s->direct_read_bytes+=got;
                 /* Only an explicit parameter rejection before a data phase
@@ -150,6 +158,34 @@ int psmtp_install_prepare(psmtp_install_session **out,const psmtp_op_ref *ref,mt
 fail:
     (void)psmtp_install_close(s,0);return rc;
 }
+int psmtp_install_prepare_remote(psmtp_install_session **out,const char *url,const char *display_name,
+    const uint8_t header[0x440],uint64_t total_size,psmtp_pkg_info *info,FILE *log){
+    unsigned count=0;int rc;psmtp_install_session *s;
+    if(!out || !url || !header || !info)return MTP_STATE;
+    *out=NULL;
+    if(__atomic_load_n(&installer_stopping,__ATOMIC_ACQUIRE))return MTP_CANCELLED;
+    for(psmtp_install_session *at=sessions;at;at=at->next)++count;
+    if(count>=16)return MTP_LIMIT;
+    if(!psmtp_remote_url_valid(url) || total_size<0x440u)return MTP_UNSUPPORTED;
+    s=calloc(1,sizeof(*s));if(!s)return MTP_MEMORY;
+    s->next=sessions;sessions=s;s->fd=s->pin=s->task=-1;s->log=log;s->remote_url=1;
+    memcpy(s->remote_header,header,0x440u);
+    snprintf(s->url,sizeof(s->url),"%s",url);
+    if(display_name && display_name[0])snprintf(s->ref.name,sizeof(s->ref.name),"%s",display_name);
+    else psmtp_remote_url_name(url,s->ref.name,sizeof(s->ref.name));
+    s->ref.location.kind=PSMTP_LOCATION_INTERNAL;
+    snprintf(s->ref.location.label,sizeof(s->ref.location.label),"%s","HTTP / LAN (Background)");
+    s->source=(psmtp_pkg_source){s,total_size,source_read};
+    s->install_step=PSMTP_INSTALL_INSPECT;
+    rc=psmtp_pkg_inspect(&s->source,&s->info);
+    if(!rc && !psmtp_pkg_install_title_allowed(s->info.title_id)){
+        if(log)fprintf(log,"stage=install-identity-guard blocked=1 remote=1 current-title=" PSMTP_TITLE_ID "\n");
+        rc=MTP_UNSUPPORTED;
+    }
+    if(rc){log_install_failure(s,rc);(void)psmtp_install_close(s,0);return rc;}
+    if(log)fprintf(log,"stage=remote-install-prepare title-id=%.9s patch=%d bytes=%" PRIu64 " install-bytes=%" PRIu64 "\n",s->info.title_id,s->info.patch,s->info.size,s->info.install_bytes);
+    *info=s->info;*out=s;return 0;
+}
 int psmtp_install_prepare_stream(psmtp_install_session **out,const char *name,const psmtp_phone_source *stream,
     void (*retain)(void *),void (*release)(void *),FILE *log){
     unsigned count=0;
@@ -204,6 +240,12 @@ int psmtp_install_can_phone_direct(const psmtp_install_session *s){
     if(!s || !s->client)return 0;
     return s->phone.partial_supported && (s->source.size<UINT32_MAX || s->phone.extended);
 }
+int psmtp_install_can_handoff(const psmtp_install_session *s){
+    return s && s->owned && s->started && !s->background && !s->client && !s->stream.read && !s->temporary;
+}
+int psmtp_install_is_remote(const psmtp_install_session *s){
+    return s?s->remote_url:0;
+}
 int psmtp_install_is_owned(const psmtp_install_session *s){
     return s?s->owned:0;
 }
@@ -249,10 +291,10 @@ int psmtp_install_begin(psmtp_install_session *s,int confirmed){
         required+=s->source.size-available;
     }
     rc=psmtp_space_require("/","/data",required,s->log);if(rc)return rc;
-    n=s->direct?0:snprintf(s->url,sizeof(s->url),"%s%s",!strncmp(s->ref.path,"/data/",6)?"/user":"",s->ref.path);
+    n=(s->direct || s->remote_url)?0:snprintf(s->url,sizeof(s->url),"%s%s",!strncmp(s->ref.path,"/data/",6)?"/user":"",s->ref.path);
     if(n<0 || (size_t)n>=sizeof(s->url))return MTP_LIMIT;
-    const char *transport=s->stream.read?"usb-growing-file":s->direct?"phone-loopback":"native-storage";
-    fprintf(s->log,"stage=install-source transport=%s network-init=%d staging-copy=0\n",transport,s->direct);
+    const char *transport=s->remote_url?"remote-http":s->stream.read?"usb-growing-file":s->direct?"phone-loopback":"native-storage";
+    fprintf(s->log,"stage=install-source transport=%s network-init=%d staging-copy=0\n",transport,s->direct || s->remote_url);
     rc=service_init(s->log,&s->native_error,&s->install_step);if(rc){log_install_failure(s,rc);return rc;}if(stopped(s))return MTP_CANCELLED;
     if(s->info.patch){int32_t exists=-1,query=MTP_UNSUPPORTED;s->install_step=PSMTP_INSTALL_PATCH_BASE;
         if(service.app_exists)query=service.app_exists(s->info.title_id,&exists);
@@ -263,21 +305,24 @@ int psmtp_install_begin(psmtp_install_session *s,int confirmed){
     }
     rc=sceUserServiceGetInitialUser(&user);if(rc){s->native_error=(uint32_t)rc;return rc;}
     memset(&params,0,sizeof(params));params.user=user;params.entitlement=5;params.id=s->info.content_id;params.url=s->url;params.name=s->ref.name;params.icon="";params.scenario="0";params.type=s->info.package_type;params.subtype="";params.size=s->source.size;params.option=0x10000;
-    if(s->direct){int module=find_module("libSceBgft");psmtp_phone_source source=s->stream.read?s->stream:
-            (psmtp_phone_source){
-                .user=s,.client=s->client,.size=s->source.size,.read=source_read,.validate=direct_validate,
-                .control=s->control,.control_user=s->control_user,.chunk_bytes=s->direct_chunk,
-                .available=NULL,.validate_interval_ms=5000u,.head_cache_bytes=512u*1024u
-            };
-        if(!s->stream.read)fprintf(s->log,"stage=install-phone-read speed-boost=%d mtp-request-max=%zu mode=shared-lru-cache validate-interval-ms=5000 head-cache=524288\n",s->direct_boost,source.chunk_bytes);
+    if(s->direct || s->remote_url){int module=find_module("libSceBgft");
         service.url=NULL;s->install_step=PSMTP_INSTALL_REGISTER;
         if(symbol(module,s->info.patch?"sceBgftServiceIntDebugDownloadRegisterPkg":"sceBgftServiceIntDownloadRegisterTask",&service.url,sizeof(service.url))){log_install_failure(s,MTP_UNSUPPORTED);return MTP_UNSUPPORTED;}
-        rc=psmtp_phone_server_open(&s->bridge,&source,s->url,sizeof(s->url),s->log);if(rc){log_install_failure(s,rc);return rc;}
+        if(s->direct){
+            psmtp_phone_source source=s->stream.read?s->stream:
+                (psmtp_phone_source){
+                    .user=s,.client=s->client,.size=s->source.size,.read=source_read,.validate=direct_validate,
+                    .control=s->control,.control_user=s->control_user,.chunk_bytes=s->direct_chunk,
+                    .available=NULL,.validate_interval_ms=5000u,.head_cache_bytes=512u*1024u
+                };
+            if(!s->stream.read)fprintf(s->log,"stage=install-phone-read speed-boost=%d mtp-request-max=%zu mode=shared-lru-cache validate-interval-ms=5000 head-cache=524288\n",s->direct_boost,source.chunk_bytes);
+            rc=psmtp_phone_server_open(&s->bridge,&source,s->url,sizeof(s->url),s->log);if(rc){log_install_failure(s,rc);return rc;}
+        }
     }
     s->install_step=PSMTP_INSTALL_REGISTER;
     {int32_t task=-1;
-        if(s->direct)rc=service.url(&params,&task);else {install_storage_param local={0};local.param=params;local.slot=0;rc=service.storage(&local,&task);}
-        fprintf(s->log,"stage=install-register rc=0x%08x task=%d bytes=%" PRIu64 " phone=%d patch=%d transport=%s\n",(unsigned)rc,task,s->source.size,s->client!=NULL,s->info.patch,transport);
+        if(s->direct || s->remote_url)rc=service.url(&params,&task);else {install_storage_param local={0};local.param=params;local.slot=0;rc=service.storage(&local,&task);}
+        fprintf(s->log,"stage=install-register rc=0x%08x task=%d bytes=%" PRIu64 " phone=%d remote=%d patch=%d transport=%s\n",(unsigned)rc,task,s->source.size,s->client!=NULL,s->remote_url,s->info.patch,transport);
         /* A failed registration can return someone else's existing task ID. */
         if(rc){s->native_error=(uint32_t)rc;log_install_failure(s,rc);return rc;}if(task<0)return MTP_PROTOCOL;s->task=task;s->owned=1;}
     if(stopped(s))return MTP_CANCELLED;
@@ -350,9 +395,18 @@ int psmtp_install_close_report(psmtp_install_session *s,int cancel,uint32_t *nat
 }
 int psmtp_install_close(psmtp_install_session *s,int cancel){return psmtp_install_close_report(s,cancel,NULL);}
 int psmtp_install_close_session(psmtp_install_session **owner,int cancel,uint32_t *native){psmtp_install_session *at,*s=owner?*owner:NULL;int rc=psmtp_install_close_report(s,cancel,native);if(owner){for(at=sessions;at && at!=s;at=at->next){}if(!at)*owner=NULL;}return rc;}
+int psmtp_install_handoff_remote(psmtp_install_session **session,psmtp_install_report *report){
+    psmtp_install_session *s=session?*session:NULL;
+    if(!s || !report || !s->remote_url || !s->owned || !s->started || s->background)return MTP_STATE;
+    s->background=1;
+    memset(report,0,sizeof(*report));report->task=s->task;report->background=1;
+    if(s->log)fprintf(s->log,"stage=install-handoff-remote task=%d remote-url=1\n",s->task);
+    s->log=NULL;*session=NULL;return 0;
+}
 int psmtp_install_handoff(psmtp_install_session **session,psmtp_install_report *report){
     psmtp_install_session *s=session?*session:NULL;int warning=0;
     if(!s || !report || !s->owned || !s->started || s->client || s->stream.read || s->background)return MTP_STATE;
+    if(s->remote_url)return psmtp_install_handoff_remote(session,report);
     /* BGFT uses a native storage path, never an application callback. No USB,
      * borrowed stack, worker cookie or process-root descriptor is handed off. */
     s->background=1;

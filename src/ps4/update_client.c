@@ -159,14 +159,15 @@ done:
     else {free(h);__atomic_store_n(&http_in_use,0,__ATOMIC_RELEASE);}
     return rc;
 }
-static int http_open(update_http **out,const char *url,psmtp_work *work,int download,const psmtp_download_link *link){
-    update_http *h;int rc;uint64_t now=update_now();*out=NULL;
-    if(!now || (!link && !psmtp_update_https(url)))return MTP_UNSUPPORTED;
+static int http_open_ex(update_http **out,const char *url,psmtp_work *work,int download,const psmtp_download_link *link,int probe_range){
+    update_http *h;int rc,is_https=(!strncmp(url,"https://",8));uint64_t now=update_now();*out=NULL;
+    if(!now || (!probe_range && !link && !psmtp_update_https(url)))return MTP_UNSUPPORTED;
+    if(probe_range && strncmp(url,"http://",7) && !is_https)return MTP_UNSUPPORTED;
     if(__atomic_exchange_n(&http_in_use,1,__ATOMIC_ACQ_REL))return MTP_STATE;
     h=calloc(1,sizeof(*h));
     if(!h){__atomic_store_n(&http_in_use,0,__ATOMIC_RELEASE);return MTP_MEMORY;}
     *out=h;h->work=work;h->log=psmtp_work_log(work);h->pool=h->ssl=h->http=h->template_id=h->connection=h->request=-1;
-    h->deadline=now+(link?UINT64_C(30000):download?UINT64_C(1800000):UINT64_C(8000));
+    h->deadline=now+(probe_range?UINT64_C(15000):link?UINT64_C(30000):download?UINT64_C(1800000):UINT64_C(8000));
     rc=update_platform_open(h);if(rc)return online_failure(h,"load-modules",rc,rc);
     /* Each client owns its pool and TLS context. The network stack is shared with LAN and the installer. */
 #ifdef PSMTP_TEST_UPDATER
@@ -178,35 +179,41 @@ static int http_open(update_http **out,const char *url,psmtp_work *work,int down
     h->pool=h->api.pool_create("psmtp-update",2*1024*1024,0);if(h->pool<0)return online_failure(h,"create-pool",h->pool,MTP_MEMORY);
     h->ssl=h->api.ssl_init(4*1024*1024);if(h->ssl<0)return online_failure(h,"initialize-ssl",h->ssl,MTP_IO);
     h->http=h->api.http_init(h->pool,h->ssl,2*1024*1024);if(h->http<0)return online_failure(h,"initialize-http",h->http,MTP_IO);
-    rc=update_platform_trust(h);if(rc)return online_failure(h,"load-trust-roots",rc,MTP_IO);
+    if(is_https){rc=update_platform_trust(h);if(rc)return online_failure(h,"load-trust-roots",rc,MTP_IO);}
     h->template_id=h->api.template_create(h->http,link && *link->agent ? link->agent : "PS-MTP-Explorer/" PSMTP_VERSION,2,0);if(h->template_id<0)return online_failure(h,"create-template",h->template_id,MTP_IO);
     /* Native TLS verification stays enabled. Link redirects are checked before
      * each request so native auto-redirect cannot forward credentials. */
-    unsigned initial_timeout=link?7000000u:2000000u;
+    unsigned initial_timeout=probe_range?5000000u:link?7000000u:2000000u;
     if(h->api.redirect(h->template_id,0) || h->api.resolve_timeout(h->template_id,initial_timeout) ||
        h->api.connect_timeout(h->template_id,initial_timeout) || h->api.send_timeout(h->template_id,initial_timeout) ||
-       h->api.recv_timeout(h->template_id,link?12000000u:download?5000000u:2000000u))return MTP_IO;
+       h->api.recv_timeout(h->template_id,probe_range?8000000u:link?12000000u:download?5000000u:2000000u))return MTP_IO;
     rc=update_check(h);if(rc)return rc;
     /* The persistent connection path retains the context's custom trust. */
     h->connection=h->api.connect_create(h->template_id,url,1);if(h->connection<0)return online_failure(h,"create-connection",h->connection,MTP_IO);
     h->request=h->api.request_create(h->connection,0,url,0);if(h->request<0)return online_failure(h,"create-request",h->request,MTP_IO);
 #ifndef PSMTP_TEST_UPDATER
-    if (link) {
+    if (link || probe_range) {
         int32_t (*add)(int32_t, const char *, const char *, int32_t);
         if (psmtp_optional_symbol(h->modules[2], "sceHttpAddRequestHeader", &add, sizeof(add))) {
             if(h->log)fputs("stage=https-missing-symbol symbol=sceHttpAddRequestHeader\n",h->log);
             return online_failure(h,"resolve-request-header",0,MTP_UNSUPPORTED);
         }
-        if (add(h->request, "Accept-Encoding", "identity", 0) ||
-            (*link->referer && add(h->request, "Referer", link->referer, 0)) ||
-            (*link->cookie && add(h->request, "Cookie", link->cookie, 0))) return MTP_IO;
+        if (add(h->request, "Accept-Encoding", "identity", 0)) return MTP_IO;
+        if (probe_range && add(h->request, "Range", "bytes=0-1087", 0)) return MTP_IO;
+        if (link && ((*link->referer && add(h->request, "Referer", link->referer, 0)) ||
+                     (*link->cookie && add(h->request, "Cookie", link->cookie, 0)))) return MTP_IO;
     }
 #endif
-    rc=h->api.send(h->request,NULL,0);if(h->log)fprintf(h->log,"stage=update-http-send download=%d native=0x%08x\n",download,(unsigned)rc);if(rc)return online_failure(h,"send-request",rc,MTP_IO);
+    rc=h->api.send(h->request,NULL,0);if(h->log)fprintf(h->log,"stage=update-http-send download=%d probe=%d native=0x%08x\n",download,probe_range,(unsigned)rc);if(rc)return online_failure(h,"send-request",rc,MTP_IO);
     if(h->api.status(h->request,&h->http_status))return MTP_IO;
-    if(h->log)fprintf(h->log,"stage=update-http-status download=%d code=%d tls-verification=bundled-roots\n",download,h->http_status);
-    if(h->http_status!=200)return MTP_RESPONSE;
+    if(h->log)fprintf(h->log,"stage=update-http-status download=%d probe=%d code=%d\n",download,probe_range,h->http_status);
+    if(probe_range){
+        if(h->http_status!=200 && h->http_status!=206)return MTP_RESPONSE;
+    }else if(h->http_status!=200)return MTP_RESPONSE;
     return update_check(h);
+}
+static int http_open(update_http **out,const char *url,psmtp_work *work,int download,const psmtp_download_link *link){
+    return http_open_ex(out,url,work,download,link,0);
 }
 static int read_piece(update_http *h,void *bytes,size_t cap,size_t *got){int n,rc=update_check(h);*got=0;if(rc)return rc;n=h->api.read(h->request,bytes,(uint32_t)cap);if(n<0)return online_failure(h,"read-response",n,MTP_IO);if((unsigned)n>cap)return MTP_PROTOCOL;*got=(size_t)n;return update_check(h);}
 /* Match a single response header token without reading past the native buffer. */
@@ -356,6 +363,158 @@ int psmtp_https_read(psmtp_https_stream *h, void *bytes, size_t capacity, size_t
 
 int psmtp_https_close(psmtp_https_stream *h) {
     return http_close(h);
+}
+
+static int probe_url_valid(const char *url){
+    size_t scheme=0,len,authority;
+    if(!url)return 0;
+    if(!strncmp(url,"http://",7))scheme=7;
+    else if(!strncmp(url,"https://",8))scheme=8;
+    else return 0;
+    len=strlen(url);
+    if(len<=scheme || len>=1024u)return 0;
+    authority=strcspn(url+scheme,"/?#");
+    if(!authority || memchr(url+scheme,'@',authority))return 0;
+    for(const unsigned char *at=(const unsigned char *)url;*at;++at)
+        if(*at<=32 || *at>=127 || *at=='#' || *at=='\\')return 0;
+    return 1;
+}
+
+static int parse_content_range_total(const char *headers,size_t length,uint64_t *total){
+    const char *at=headers,*end=headers+length;
+    *total=0;
+    while(at<end){
+        const char *lf=memchr(at,'\n',(size_t)(end-at));
+        const char *line_end=lf?lf:end;
+        if((size_t)(line_end-at)>14 && !strncasecmp(at,"Content-Range:",14)){
+            const char *v=at+14;
+            const char *slash;
+            uint64_t value=0;
+            unsigned digits=0;
+            while(v<line_end && (*v==' ' || *v=='\t'))++v;
+            slash=memchr(v,'/',(size_t)(line_end-v));
+            if(!slash)return 0;
+            v=slash+1;
+            while(v<line_end && (*v>='0' && *v<='9')){
+                unsigned d=(unsigned)(*v-'0');
+                if(value>(UINT64_MAX-d)/10u)return 0;
+                value=value*10u+d;
+                ++digits;
+                ++v;
+            }
+            if(!digits || value<0x440u)return 0;
+            while(v<line_end && (*v=='\r' || *v==' ' || *v=='\t'))++v;
+            if(v!=line_end)return 0;
+            *total=value;
+            return 1;
+        }
+        at=lf?lf+1:end;
+    }
+    return 0;
+}
+
+static char *probe_redirect_url(const char *current,const char *headers,size_t length){
+    size_t scheme=(!strncmp(current,"https://",8))?8:7;
+    const char *end=headers+length;
+    while(headers<end){
+        const char *newline=memchr(headers,'\n',(size_t)(end-headers));
+        const char *line_end=newline?newline:end;
+        if(line_end-headers>9 && !strncasecmp(headers,"Location:",9)){
+            const char *value=headers+9;
+            size_t value_size,prefix,path;
+            int add_slash;
+            char *next;
+            while(value<line_end && (*value==' ' || *value=='\t'))++value;
+            while(line_end>value && (line_end[-1]=='\r' || line_end[-1]==' ' || line_end[-1]=='\t'))--line_end;
+            {const char *frag=memchr(value,'#',(size_t)(line_end-value));if(frag)line_end=frag;}
+            if(value==line_end)return NULL;
+            value_size=(size_t)(line_end-value);
+            if(memchr(value,0,value_size))return NULL;
+            path=scheme+strcspn(current+scheme,"/?");
+            if((value_size>=7 && !memcmp(value,"http://",7)) || (value_size>=8 && !memcmp(value,"https://",8)))prefix=0;
+            else if(value_size>=2 && value[0]=='/' && value[1]=='/')prefix=scheme-2;
+            else if(value[0]=='/')prefix=path;
+            else if(value[0]=='?')prefix=strcspn(current,"?");
+            else {
+                size_t part=0;
+                while(part<value_size && value[part]!='/' && value[part]!='?'){if(value[part]==':')return NULL;++part;}
+                prefix=strcspn(current,"?");
+                while(prefix>path && current[prefix-1]!='/')--prefix;
+            }
+            add_slash=prefix==path && value[0]!='/' && value[0]!='?';
+            if(prefix+(size_t)add_slash+value_size>=1024u)return NULL;
+            next=malloc(prefix+(size_t)add_slash+value_size+1);
+            if(!next)return NULL;
+            memcpy(next,current,prefix);
+            if(add_slash)next[prefix++]='/';
+            memcpy(next+prefix,value,value_size);
+            next[prefix+value_size]=0;
+            if(probe_url_valid(next))return next;
+            free(next);
+            return NULL;
+        }
+        headers=newline?newline+1:end;
+    }
+    return NULL;
+}
+
+int psmtp_http_probe_pkg(const char *url,psmtp_work *work,uint8_t header[0x440],uint64_t *total_size,int *http_status,FILE *log){
+    update_http *h=NULL;
+    char *owned_url=NULL;
+    const char *current=url;
+    uint64_t started=update_now(),total=0;
+    size_t got=0;
+    int rc=MTP_PROTOCOL,status=0;
+    if(total_size)*total_size=0;
+    if(http_status)*http_status=0;
+    if(!header || !total_size || !probe_url_valid(url))return MTP_UNSUPPORTED;
+    memset(header,0,0x440);
+    for(unsigned attempt=0;;++attempt){
+        rc=http_open_ex(&h,current,work,0,NULL,1);
+        status=h?h->http_status:0;
+        if(http_status)*http_status=status;
+        if(rc && (rc!=MTP_RESPONSE || (status!=301 && status!=302 && status!=303 && status!=307 && status!=308)))break;
+        char *headers=NULL;
+        size_t hlen=0;
+        if(direct_response_headers(h,&headers,&hlen)){rc=MTP_IO;break;}
+        if(!rc){
+            if(header_token(headers,hlen,"Content-Encoding",NULL) && !header_token(headers,hlen,"Content-Encoding","identity")){rc=MTP_VERIFY;break;}
+            if(status==206){
+                if(!parse_content_range_total(headers,hlen,&total)){rc=MTP_VERIFY;break;}
+            }else {
+                int type=-1;
+                uint64_t length=0;
+                if(h->api.length(h->request,&type,&length) || type!=0 || length<0x440u){rc=MTP_VERIFY;break;}
+                total=length;
+            }
+            break;
+        }
+        if(attempt>=4 || update_now()-started>=15000){break;}
+        char *next=probe_redirect_url(current,headers,hlen);
+        if(!next)break;
+        rc=http_close(h);h=NULL;
+        if(rc){free(next);break;}
+        free(owned_url);
+        current=owned_url=next;
+    }
+    if(!rc && h){
+        while(got<0x440u){
+            size_t piece=0;
+            rc=read_piece(h,header+got,0x440u-got,&piece);
+            if(rc)break;
+            if(!piece){rc=MTP_VERIFY;break;}
+            got+=piece;
+        }
+        if(!rc && memcmp(header,"\x7f""CNT",4))rc=MTP_VERIFY;
+    }
+    if(h){
+        int close_rc=http_close(h);
+        if(!rc)rc=close_rc;
+    }
+    free(owned_url);
+    if(!rc)*total_size=total;
+    if(log)fprintf(log,"stage=remote-pkg-probe status=%d http=%d total=%" PRIu64 " header-bytes=%zu\n",rc,status,total,got);
+    return rc;
 }
 
 static int header_read(void *v,uint64_t offset,uint8_t *out,size_t n){int fd=*(int *)v;if(offset>INT64_MAX || lseek(fd,(off_t)offset,SEEK_SET)!=(off_t)offset)return MTP_IO;
