@@ -67,6 +67,14 @@ int psmtp_stream_boost_get(void) {
     return psmtp_daemon_boost_get();
 }
 
+int psmtp_stream_download(mtp_client *client, uint32_t handle, uint64_t size, uint8_t *buffer, size_t capacity,
+                          mtp_download_consume consume, mtp_download_progress progress, void *user,
+                          mtp_download_stats *stats, FILE *log) {
+    (void)client; (void)handle; (void)size; (void)buffer; (void)capacity;
+    (void)consume; (void)progress; (void)user; (void)stats; (void)log;
+    return MTP_UNSUPPORTED;
+}
+
 void psmtp_work_bind_io(psmtp_work_io_scope *scope, int (*flush)(void *), int (*validate)(void *), void *user) {
     if (scope) scope->work = NULL;
     (void)flush;
