@@ -5,9 +5,14 @@
 
 #define PSMTP_LAN_QR_VERSION 8
 #define PSMTP_LAN_QR_BYTES 302
+#define PSMTP_LAN_URL_MAX 1024u
+#define PSMTP_LAN_NAME_MAX 256u
 
 typedef struct {
     int visible, code, decision;
+    int pushed_ready;
+    char pushed_url[PSMTP_LAN_URL_MAX];
+    char pushed_name[PSMTP_LAN_NAME_MAX];
 } psmtp_lan_pair_ui;
 
 void psmtp_lan_commit(const uint8_t pin[16],const uint8_t nonce[16],uint8_t out[32]);

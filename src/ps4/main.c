@@ -137,6 +137,8 @@ static void batch_action(size_t);
 static void multi_end(void){app.multi_mode=0;app.marked_count=0;}
 static void notice_dialog(const char *,const char *);
 static int install_from_url(void);
+static int install_from_url_value(const char *preset_url,const char *preset_name);
+static void poll_pushed_url(void);
 static int ime_pump(void *);
 static void usb_receiver_tick(uint64_t);
 static int accessory_owns_usb(void){
@@ -1261,7 +1263,23 @@ done:
     }
     fprintf(app.stream,"stage=install-selection status=%d native=0x%08x original-source-removed=0 cleanup-warning=%d\n",rc,report.native_error,cleanup_rc);app.copying=0;copy_checkpoint();(void)psmtp_screen_buttons();return rc;
 }
+static void poll_pushed_url(void){
+    if(app.copying || !app.usb_receiver_running || !app.usb_receiver_report.wireless)return;
+    psmtp_lan_pair_ui *pairing=&app.usb_receiver_report.pairing;
+    if(!__atomic_load_n(&pairing->pushed_ready,__ATOMIC_ACQUIRE))return;
+    char pushed_url[PSMTP_LAN_URL_MAX],pushed_name[PSMTP_LAN_NAME_MAX];
+    memcpy(pushed_url,pairing->pushed_url,sizeof(pushed_url));
+    pushed_url[sizeof(pushed_url)-1]=0;
+    memcpy(pushed_name,pairing->pushed_name,sizeof(pushed_name));
+    pushed_name[sizeof(pushed_name)-1]=0;
+    __atomic_store_n(&pairing->pushed_ready,0,__ATOMIC_RELEASE);
+    fprintf(app.stream,"stage=lan-url-push-dispatch name=\"%.64s\"\n",pushed_name);
+    (void)install_from_url_value(pushed_url,pushed_name);
+}
 static int install_from_url(void){
+    return install_from_url_value(NULL,NULL);
+}
+static int install_from_url_value(const char *preset_url,const char *preset_name){
     char recent[PSMTP_REMOTE_URL_HISTORY][PSMTP_REMOTE_URL_MAX];
     char url[PSMTP_REMOTE_URL_MAX],display_name[256],ime_error[128]="",err_text[384];
     size_t recent_count=0;
@@ -1269,24 +1287,34 @@ static int install_from_url(void){
     copy_ui ui={0};install_work task={0};uint32_t buttons;
     int rc=0,close_rc=0;
     preview_quiet();
-    (void)psmtp_remote_urls_load(recent,&recent_count,app.stream);
-    if(recent_count)psmtp_remote_url_prefix(recent[0],url,sizeof(url));
-    else snprintf(url,sizeof(url),"http://");
-    app.preview_pause=1;
-    (void)psmtp_screen_buttons();
-    while(psmtp_screen_buttons_down()&(ORBIS_PAD_BUTTON_CROSS|ORBIS_PAD_BUTTON_CIRCLE|ORBIS_PAD_BUTTON_OPTIONS|ORBIS_PAD_BUTTON_TRIANGLE)){
-        if(ime_pump(ime_error)){app.preview_pause=0;return MTP_CANCELLED;}
-        sceKernelUsleep(16000);
+    if(preset_url && preset_url[0]){
+        if(!psmtp_remote_url_valid(preset_url)){
+            strcpy(app.status,"Rejected invalid URL from phone.");
+            return MTP_VERIFY;
+        }
+        snprintf(url,sizeof(url),"%s",preset_url);
+        if(preset_name && preset_name[0])snprintf(display_name,sizeof(display_name),"%s",preset_name);
+        else psmtp_remote_url_name(url,display_name,sizeof(display_name));
+    }else{
+        (void)psmtp_remote_urls_load(recent,&recent_count,app.stream);
+        if(recent_count)psmtp_remote_url_prefix(recent[0],url,sizeof(url));
+        else snprintf(url,sizeof(url),"http://");
+        app.preview_pause=1;
+        (void)psmtp_screen_buttons();
+        while(psmtp_screen_buttons_down()&(ORBIS_PAD_BUTTON_CROSS|ORBIS_PAD_BUTTON_CIRCLE|ORBIS_PAD_BUTTON_OPTIONS|ORBIS_PAD_BUTTON_TRIANGLE)){
+            if(ime_pump(ime_error)){app.preview_pause=0;return MTP_CANCELLED;}
+            sceKernelUsleep(16000);
+        }
+        for(;;){
+            rc=psmtp_ime_text(ime_error[0]?ime_error:"Enter HTTP PKG URL (phone/PC LAN)",url,sizeof(url),ime_pump,ime_error,app.stream);
+            if(psmtp_ime_busy())psmtp_ps4_exit(1,app.file);
+            if(rc){app.preview_pause=0;return rc;}
+            if(!psmtp_remote_url_valid(url)){strcpy(ime_error,"Use http://IP:port/file.pkg (no spaces)");continue;}
+            break;
+        }
+        app.preview_pause=0;
+        psmtp_remote_url_name(url,display_name,sizeof(display_name));
     }
-    for(;;){
-        rc=psmtp_ime_text(ime_error[0]?ime_error:"Enter HTTP PKG URL (phone/PC LAN)",url,sizeof(url),ime_pump,ime_error,app.stream);
-        if(psmtp_ime_busy())psmtp_ps4_exit(1,app.file);
-        if(rc){app.preview_pause=0;return rc;}
-        if(!psmtp_remote_url_valid(url)){strcpy(ime_error,"Use http://IP:port/file.pkg (no spaces)");continue;}
-        break;
-    }
-    app.preview_pause=0;
-    psmtp_remote_url_name(url,display_name,sizeof(display_name));
     app.copying=1;app.progress_hidden=0;
     task.session=&session;task.remote=1;task.url=url;task.display_name=display_name;
     task.info=&info;task.report=&report;task.plan=&plan;task.step=4;
@@ -2255,6 +2283,7 @@ static int browse(void *unused,mtp_client *client,FILE *out) {
         if(app.refresh_requested) {app.refresh_requested=0;(void)poll_devices(1);}
 #ifndef PSMTP_TEST_EXPLORER
         if(usb_progress_pending())usb_job_dialog();
+        poll_pushed_url();
         if(app.exit_requested)break;
 #endif
         if(app.target.kind!=PSMTP_LOCATION_PHONE) {
@@ -2534,6 +2563,7 @@ int main(void) {
         }
         if(app.switch_requested) {app.switch_requested=0;activate_local(local);}
         if(usb_progress_pending())usb_job_dialog();
+        poll_pushed_url();
         if(app.exit_requested || psmtp_screen_error())break;
         idle_refresh();panel.view=PSMTP_VIEW_LOCAL;panel.local=local;
         draw_ui(&app.ring,0,app.status,1,app.scan_status,&panel,NULL);

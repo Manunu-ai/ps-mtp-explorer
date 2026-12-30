@@ -6,6 +6,7 @@
 #include "monotonic.h"
 #include "optional_module.h"
 #include "qrcodegen.h"
+#include "remote_urls.h"
 #define sceNetErrnoLoc psmtp_sdk_errno_placeholder
 #include <orbis/Net.h>
 #undef sceNetErrnoLoc
@@ -243,6 +244,47 @@ static int pin_pair(psmtp_lan_server *server) {
     return rc;
 }
 
+static int receive_pushed_url(psmtp_lan_server *server){
+    uint8_t header[4];
+    char url[PSMTP_LAN_URL_MAX],name[PSMTP_LAN_NAME_MAX];
+    uint8_t reply[8]={'P','S','R','1',0,0,0,0};
+    unsigned url_len,name_len;
+    size_t i;
+    psmtp_lan_pair_ui *pairing=server->pairing;
+    server->until=now()+5000;
+    if(br_sslio_read_all(&server->io,header,sizeof(header)))return MTP_DISCONNECTED;
+    url_len=((unsigned)header[0]<<8)|header[1];
+    name_len=((unsigned)header[2]<<8)|header[3];
+    if(!url_len || url_len>=sizeof(url) || name_len>=sizeof(name)){
+        reply[7]=(uint8_t)PSMTP_DOWNLOAD_INVALID_DATA;
+        (void)psmtp_lan_write(server,reply,sizeof(reply));
+        return MTP_VERIFY;
+    }
+    if(br_sslio_read_all(&server->io,url,url_len))return MTP_DISCONNECTED;
+    url[url_len]=0;
+    if(name_len && br_sslio_read_all(&server->io,name,name_len))return MTP_DISCONNECTED;
+    name[name_len]=0;
+    for(i=0;i<name_len;++i){
+        unsigned char c=(unsigned char)name[i];
+        if(c<32 || c==127 || c=='/' || c=='\\')name[i]=' ';
+    }
+    if(!psmtp_remote_url_valid(url)){
+        reply[7]=(uint8_t)PSMTP_DOWNLOAD_INVALID_DATA;
+        (void)psmtp_lan_write(server,reply,sizeof(reply));
+        return MTP_VERIFY;
+    }
+    if(!pairing || __atomic_load_n(&pairing->pushed_ready,__ATOMIC_ACQUIRE)){
+        reply[7]=(uint8_t)PSMTP_DOWNLOAD_SOURCE_BUSY;
+        (void)psmtp_lan_write(server,reply,sizeof(reply));
+        return MTP_STATE;
+    }
+    memcpy(pairing->pushed_url,url,url_len+1);
+    memcpy(pairing->pushed_name,name,name_len+1);
+    __atomic_store_n(&pairing->pushed_ready,1,__ATOMIC_RELEASE);
+    fprintf(psmtp_work_log(server->work),"stage=lan-url-push bytes=%u name_len=%u\n",url_len,name_len);
+    return psmtp_lan_write(server,reply,sizeof(reply));
+}
+
 int psmtp_lan_accept(psmtp_lan_server *server){
     static const uint16_t suites[]={BR_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
         BR_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256};
@@ -287,8 +329,14 @@ int psmtp_lan_accept(psmtp_lan_server *server){
             goto reject;
         }
         if(memcmp(greeting,"PSL1",4) || br_sslio_read_all(&server->io,greeting+4,17) ||
-            !psmtp_lan_pair_equal(greeting+4,identity.token,sizeof(identity.token)) || greeting[20]>1)goto reject;
+            !psmtp_lan_pair_equal(greeting+4,identity.token,sizeof(identity.token)) || greeting[20]>2)goto reject;
         if(psmtp_lan_write(server,"PSR1\0\0\0\0",8))goto reject;
+        if(greeting[20]==2){
+            int prc=receive_pushed_url(server);
+            fprintf(psmtp_work_log(server->work),"stage=lan-url-push-done status=%d\n",prc);
+            (void)sceNetSocketClose(server->peer);server->peer=-1;
+            continue;
+        }
         if(greeting[20]==1){
             br_ssl_session_parameters session;
             br_ssl_engine_get_session_parameters(&server->tls.eng,&session);
