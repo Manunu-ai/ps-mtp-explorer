@@ -260,6 +260,17 @@ static int64_t file_size_of(const char *path) {
     return sz;
 }
 
+static ssize_t read_exact_up_to(int fd, uint8_t *buf, size_t cap) {
+    size_t total = 0;
+    while (total < cap) {
+        ssize_t n = read(fd, buf + total, cap - total);
+        if (n < 0) { if (errno == EINTR) continue; return -1; }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    return (ssize_t)total;
+}
+
 static int files_equal(const char *a, const char *b) {
     int64_t sa = file_size_of(a), sb = file_size_of(b);
     int fa, fb, eq = 1;
@@ -271,8 +282,8 @@ static int files_equal(const char *a, const char *b) {
     xb = malloc(65536u);
     if (fa < 0 || fb < 0 || !xa || !xb) eq = 0;
     while (eq) {
-        ssize_t na = read(fa, xa, 65536u);
-        ssize_t nb = read(fb, xb, 65536u);
+        ssize_t na = read_exact_up_to(fa, xa, 65536u);
+        ssize_t nb = read_exact_up_to(fb, xb, 65536u);
         if (na != nb || na < 0) { eq = 0; break; }
         if (na == 0) break;
         if (memcmp(xa, xb, (size_t)na) != 0) eq = 0;

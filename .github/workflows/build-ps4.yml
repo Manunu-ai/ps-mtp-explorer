@@ -14,9 +14,9 @@ on:
         type: boolean
 
 jobs:
-  build-windows:
-    runs-on: windows-latest
-    timeout-minutes: 45
+  build-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -32,65 +32,49 @@ jobs:
         with:
           dotnet-version: '9.0.x'
 
-      - name: Cache OpenOrbis SDK, LLVM 18.1.8, and archive sources
+      - name: Cache OpenOrbis SDK and archive sources
         uses: actions/cache@v4
         with:
           path: |
             .tools/sdk
-            .tools/llvm18
             .tools/downloads
-          key: ps4-tools-${{ runner.os }}-oo054-llvm1818-v1
+          key: ps4-tools-Linux-oo054-v1
 
-      - name: Ensure LLVM 18.1.8 is present
-        shell: pwsh
+      - name: Install LLVM 18, LLD, Ninja, and CMake
         run: |
-          if (-not (Test-Path '.tools/llvm18/bin/clang.exe')) {
-            New-Item -ItemType Directory -Force -Path '.tools/downloads', '.tools/llvm18' | Out-Null
-            $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/LLVM-18.1.8-win64.exe'
-            $exe = '.tools/downloads/LLVM-18.1.8-win64.exe'
-            Invoke-WebRequest -Uri $url -OutFile $exe
-            7z x -y $exe -o'.tools/llvm18' | Out-Null
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          & '.tools/llvm18/bin/clang.exe' --version
-          & '.tools/llvm18/bin/ld.lld.exe' --version
-
-      - name: Ensure Ninja is available
-        shell: pwsh
-        run: |
-          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
-            choco install ninja -y --no-progress
-          }
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 ninja-build cmake libicu-dev
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$(which llvm-ar-18)" "$HOME/.local/bin/llvm-ar"
+          ln -sf "$(which llvm-ranlib-18)" "$HOME/.local/bin/llvm-ranlib"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          clang-18 --version
+          ld.lld-18 --version
           ninja --version
           cmake --version
 
       - name: Bootstrap OpenOrbis PS4 Toolchain v0.5.4
-        shell: pwsh
         run: |
-          if (-not (Test-Path '.tools/sdk/OpenOrbis/PS4Toolchain')) {
-            python tools/bootstrap_openorbis.py
-          }
+          if [ ! -d '.tools/sdk/OpenOrbis/PS4Toolchain' ]; then
+            python3 tools/bootstrap_openorbis.py
+          fi
+          chmod +x .tools/sdk/OpenOrbis/PS4Toolchain/bin/linux/* || true
 
       - name: Build portable host library (strict C99 check)
-        shell: pwsh
         run: |
-          $cc = (Resolve-Path '.tools/llvm18/bin/clang.exe').Path
-          $sdk = (Resolve-Path '.tools/sdk/OpenOrbis/PS4Toolchain').Path
-          cmake -S . -B build-host -G Ninja -DCMAKE_C_COMPILER="$cc" -DCMAKE_C_FLAGS="-D_CRT_SECURE_NO_WARNINGS" -DOO_PS4_TOOLCHAIN="$sdk"
+          CC_BIN="$(which clang-18)"
+          SDK="$PWD/.tools/sdk/OpenOrbis/PS4Toolchain"
+          cmake -S . -B build-host -G Ninja -DCMAKE_C_COMPILER="$CC_BIN" -DOO_PS4_TOOLCHAIN="$SDK"
           cmake --build build-host
 
       - name: Build, inspect, and audit production PS4 PKG
-        shell: pwsh
         run: |
-          $cc = (Resolve-Path '.tools/llvm18/bin/clang.exe').Path
-          $ld = (Resolve-Path '.tools/llvm18/bin/ld.lld.exe').Path
-          $sdk = (Resolve-Path '.tools/sdk/OpenOrbis/PS4Toolchain').Path
-          python tools/build_ps4.py --production --package --sdk "$sdk" --cc "$cc" --ld "$ld" --output build-ps4
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/inspect_ps4.py build-ps4 --sdk "$sdk"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/verify_production_release.py build-ps4
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          CC_BIN="$(which clang-18)"
+          LD_BIN="$(which ld.lld-18)"
+          SDK="$PWD/.tools/sdk/OpenOrbis/PS4Toolchain"
+          python3 tools/build_ps4.py --production --package --sdk "$SDK" --cc "$CC_BIN" --ld "$LD_BIN" --output build-ps4
+          python3 tools/inspect_ps4.py build-ps4 --sdk "$SDK"
+          python3 tools/verify_production_release.py build-ps4
 
       - name: Upload production PKG artifact
         uses: actions/upload-artifact@v4
@@ -103,13 +87,12 @@ jobs:
 
       - name: Build diagnostic PKG (optional)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostic_pkg }}
-        shell: pwsh
         run: |
-          $cc = (Resolve-Path '.tools/llvm18/bin/clang.exe').Path
-          $ld = (Resolve-Path '.tools/llvm18/bin/ld.lld.exe').Path
-          $sdk = (Resolve-Path '.tools/sdk/OpenOrbis/PS4Toolchain').Path
-          python tools/build_ps4.py --experimental-usb --package --sdk "$sdk" --cc "$cc" --ld "$ld" --output build-ps4-diag
-          python tools/inspect_ps4.py build-ps4-diag --sdk "$sdk"
+          CC_BIN="$(which clang-18)"
+          LD_BIN="$(which ld.lld-18)"
+          SDK="$PWD/.tools/sdk/OpenOrbis/PS4Toolchain"
+          python3 tools/build_ps4.py --experimental-usb --package --sdk "$SDK" --cc "$CC_BIN" --ld "$LD_BIN" --output build-ps4-diag
+          python3 tools/inspect_ps4.py build-ps4-diag --sdk "$SDK"
 
       - name: Upload diagnostic PKG artifact
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostic_pkg }}
