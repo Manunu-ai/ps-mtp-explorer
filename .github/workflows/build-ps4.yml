@@ -44,6 +44,9 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 ninja-build cmake libicu-dev
+          curl -fsSL https://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb -o /tmp/libssl1.1.deb
+          sudo dpkg -i /tmp/libssl1.1.deb
+          rm -f /tmp/libssl1.1.deb
           mkdir -p "$HOME/.local/bin"
           ln -sf "$(which llvm-ar-18)" "$HOME/.local/bin/llvm-ar"
           ln -sf "$(which llvm-ranlib-18)" "$HOME/.local/bin/llvm-ranlib"
