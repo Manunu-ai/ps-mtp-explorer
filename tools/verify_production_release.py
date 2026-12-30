@@ -45,6 +45,8 @@ assert sfo['APP_VER'] == sfo['VERSION'] == package_version()
 assert report['release'] == RELEASE and sfo['APP_VER'] == package_version()
 _, _, sections = headers_and_sections(base/'psmtp.elf')
 assert not any(name.startswith(('.debug', '.zdebug')) for name,_ in sections)
+_, _, daemon_sections = headers_and_sections(base/'daemon.elf')
+assert not any(name.startswith(('.debug', '.zdebug')) for name,_ in daemon_sections)
 patterns = [rb'stage=', rb'(?i)[a-z]:[\\/]Users[\\/]', rb'(?i)/(?:Users|home)/',
             rb'psmtp-(?:scan|diag|shutdown)\.log', rb'run-start-build-',
             rb'EXPERIMENTAL USB ABI', rb'PSMTP_(?:TEST_|PS4_EXIT_TEST_ONLY|PS4_DISCOVERY_ONLY)',

@@ -282,6 +282,16 @@ int psmtp_ps4_usb_shutdown_report(FILE *out) {
     memset(&runtime.watch,0,sizeof(runtime.watch));runtime.retry_at=0;return first;
 }
 void psmtp_ps4_usb_shutdown(FILE *out){(void)psmtp_ps4_usb_shutdown_report(out);}
+int psmtp_ps4_usb_suspend(FILE *out) {
+    psmtp_usb_module_ops ops={out,usbd_is_loaded,usbd_load,usbd_find_handle,usbd_unload};
+    if(runtime.active) return MTP_STATE;
+    if(runtime.ready) {
+        if(runtime.snapshot) {runtime.api.free_list(runtime.snapshot,1);runtime.snapshot=NULL;}
+        runtime.api.exit();runtime.ready=0;
+    }
+    int rc=psmtp_usb_module_release(&runtime.module,&ops,out);
+    memset(&runtime.watch,0,sizeof(runtime.watch));runtime.retry_at=0;return rc;
+}
 typedef struct {libusb_device **list;struct libusb_device_descriptor *descriptors;FILE *out;} probe_context;
 static int probe_device(void *user,size_t index) {
     probe_context *p=user;libusb_device_handle *h=NULL;usb_mtp_interface selected;int rc;

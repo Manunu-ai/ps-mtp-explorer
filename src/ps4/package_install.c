@@ -240,6 +240,9 @@ int psmtp_install_can_phone_direct(const psmtp_install_session *s){
     if(!s || !s->client)return 0;
     return s->phone.partial_supported && (s->source.size<UINT32_MAX || s->phone.extended);
 }
+int psmtp_install_phone_extended(const psmtp_install_session *s){
+    return (s && s->client)?s->phone.extended:0;
+}
 int psmtp_install_can_handoff(const psmtp_install_session *s){
     return s && s->owned && s->started && !s->background && !s->client && !s->stream.read && !s->temporary;
 }

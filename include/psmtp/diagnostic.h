@@ -37,4 +37,5 @@ int psmtp_ps4_poll_devices(psmtp_ps4_candidate *,size_t *,int,FILE *);
 void psmtp_ps4_usb_stop(void);
 void psmtp_ps4_usb_shutdown(FILE *);
 int psmtp_ps4_usb_shutdown_report(FILE *);
+int psmtp_ps4_usb_suspend(FILE *);
 #endif

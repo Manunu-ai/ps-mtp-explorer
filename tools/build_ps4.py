@@ -40,7 +40,47 @@ RELEASE = re.search(r'^#define PSMTP_VERSION "([^"]+)"$',
                     (ROOT/'include/psmtp/version.h').read_text(), re.MULTILINE).group(1)
 SOURCES.append('src/lan_spake.c')
 SOURCES.append('src/ps4/mp4_aac.c')
-SOURCES.extend(['src/ps4/viewer.c','src/ps4/media_player.c','src/ps4/music_decoder.c','src/ps4/archive_job.c'])
+SOURCES.extend(['src/ps4/viewer.c','src/ps4/media_player.c','src/ps4/music_decoder.c','src/ps4/archive_job.c','src/ps4/bg_daemon_client.c'])
+
+DAEMON_AUTHINFO = '000000000000000000000000001C004000FF000000000080000000000000000000000000000000000000008000400040000000000000008000000000000000080040FFFF000000F000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
+DAEMON_SOURCES = [
+    'src/ps4/bg_daemon_main.c',
+    'src/ps4/bg_daemon_stubs.c',
+    'src/ps4/usb_ps4.c',
+    'src/ps4/package_install.c',
+    'src/ps4/phone_install_server.c',
+    'src/ps4/storage_space.c',
+    'src/ps4/copy_file.c',
+    'src/ps4/file_store.c',
+    'src/ps4/remote_urls.c',
+    'src/ps4/notify.c',
+    'src/http_range.c',
+    'src/install_error.c',
+    'src/pkg.c',
+    'src/copy.c',
+    'src/sha256.c',
+    'src/mtp.c',
+    'src/usb_select.c',
+    'src/usb_label.c',
+    'src/usb_module.c',
+    'src/device_watch.c',
+    'src/navigator.c',
+    'src/name.c',
+    'src/ui_format.c',
+    'src/metadata.c',
+    'src/sparse_verify.c',
+    'src/transfer_meter.c',
+    'src/direct_download.c',
+]
+
+def write_daemon_build_id(output):
+    digest = hashlib.sha256()
+    for p in sorted(set(DAEMON_SOURCES + ['src/ps4/bg_daemon_proto.h', 'src/ps4/bg_daemon_client.h', 'src/ps4/bg_daemon_client.c'])):
+        digest.update(p.encode('ascii'))
+        digest.update((ROOT / p).read_bytes())
+    build_id = digest.hexdigest()[:16]
+    (output / 'daemon_build_id.h').write_text(f'#define PSMTP_DAEMON_BUILD_ID "{build_id}"\n', encoding='ascii')
+    return build_id
 
 # These units contain HEN kernel callbacks/assembly that cannot use userland
 # stack guards. All standard application and image-decoder units stay protected.
@@ -138,7 +178,8 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     embed()
     embed_https_roots(output)
-    source_inputs=(SOURCES+['tools/build_ps4.py','tools/ps4_runtime.py','tools/package_identity.py','distribution/LICENSES.txt','src/ps4/link.x','src/ps4/font_data.inc','src/ps4/reference_assets.inc','assets/reference/icon0.png','assets/reference/provenance.json','assets/fonts/NotoSans-Light.ttf','assets/fonts/OFL.txt']+[p.relative_to(ROOT).as_posix() for p in sorted((ROOT/'assets/icons').iterdir()) if p.is_file()]+[p.relative_to(ROOT).as_posix() for p in sorted((ROOT/'include').rglob('*.h'))]+
+    daemon_build_id = write_daemon_build_id(output)
+    source_inputs=(SOURCES+['src/ps4/bg_daemon_main.c','src/ps4/bg_daemon_stubs.c','tools/build_ps4.py','tools/ps4_runtime.py','tools/package_identity.py','distribution/LICENSES.txt','src/ps4/link.x','src/ps4/font_data.inc','src/ps4/reference_assets.inc','assets/reference/icon0.png','assets/reference/provenance.json','assets/fonts/NotoSans-Light.ttf','assets/fonts/OFL.txt']+[p.relative_to(ROOT).as_posix() for p in sorted((ROOT/'assets/icons').iterdir()) if p.is_file()]+[p.relative_to(ROOT).as_posix() for p in sorted((ROOT/'include').rglob('*.h'))]+
         [p.relative_to(ROOT).as_posix() for p in sorted((ROOT/'src/ps4').glob('*.h'))]+[p.relative_to(ROOT).as_posix() for p in sorted((ROOT/'third_party/libjbc').iterdir()) if p.is_file() and p.suffix!='.c']+['third_party/stb/stb_image.h','src/preview_decode_budget.h','src/image_scale.h'])
     bearssl = ROOT/'third_party/bearssl'
     qr_sources = ['src/lan_pair.c', 'third_party/qrcodegen/qrcodegen.c']
@@ -244,7 +285,7 @@ def main():
     for source in active_sources:
         obj = output / (source.replace('/', '_') + '.o')
         compile_flags=flags
-        if source == 'src/ps4/update_client.c':
+        if source in ('src/ps4/update_client.c', 'src/ps4/bg_daemon_client.c'):
             compile_flags=flags+['-I'+str(output)]
         if source.startswith('third_party/libjbc/'):
             compile_flags=flags+['-std=gnu99','-ffreestanding','-mno-red-zone','-mno-sse','-mno-sse2','-mno-mmx','-fno-asynchronous-unwind-tables','-fno-unwind-tables','-Wno-unused-parameter']
@@ -273,7 +314,7 @@ def main():
     # Relative paths keep the Windows command line below its length limit.
     run('archive BearSSL',archive_tool+['rcs', archive.name]+[obj.name for obj in bear_objects],cwd=bear_dir)
     elf = output/'psmtp.elf'
-    libs = [*map(str,archive_libraries),str(archive),str(sdk/'lib/libc.a')] + ['-l'+x for x in ['kernel', 'SceAudioOut', 'SceVideoOut', 'SceGnmDriver', 'ScePad', 'SceUserService', 'SceSysmodule', 'SceSystemService','SceNet','SceNetCtl']]
+    libs = [*map(str,archive_libraries),str(archive),str(sdk/'lib/libc.a')] + ['-l'+x for x in ['kernel', 'SceAudioOut', 'SceVideoOut', 'SceGnmDriver', 'ScePad', 'SceUserService', 'SceSysmodule', 'SceSystemService','SceNet','SceNetCtl','SceLncUtil']]
     standalone = args.ld or (str(llvm18.parent/'ld.lld.exe') if llvm18.exists() and not args.cc else shutil.which('ld.lld'))
     if standalone or is_zig:
         linker = [standalone] if standalone else [cc[0], 'ld.lld']
@@ -289,6 +330,32 @@ def main():
     if args.production:
         link += ['--strip-debug'] if standalone or is_zig else ['-Wl,--strip-debug']
     run('link PS4 ELF', link)
+    # Build resident VSH daemon (NUEX00003) into an isolated object directory.
+    daemon_dir = output/'daemon-objs'
+    daemon_dir.mkdir(exist_ok=True)
+    daemon_flags = flags + ['-DPSMTP_DAEMON_BUILD=1', '-I'+str(output)]
+    daemon_objects = []
+    for source in DAEMON_SOURCES:
+        obj = daemon_dir / (source.replace('/', '_') + '.o')
+        run('compile daemon '+source, cc+daemon_flags+['-c', ROOT/source, '-o', obj])
+        daemon_objects.append(obj)
+    daemon_elf = output/'daemon.elf'
+    daemon_libs = [str(sdk/'lib/libc.a')] + ['-l'+x for x in ['kernel', 'SceUserService', 'SceSysmodule', 'SceSystemService', 'SceNet', 'SceNetCtl']]
+    if standalone or is_zig:
+        daemon_link = linker+['-m', 'elf_x86_64', '-pie', '--script', ROOT/'src/ps4/link.x', '--eh-frame-hdr',
+                '-z','max-page-size=0x4000',
+                '-L'+str(sdk/'lib'), sdk/'lib/crt1.o']+daemon_objects+daemon_libs+['-o', daemon_elf]
+    else:
+        daemon_link = cc+['-target', target, '-nostdlib', '-pie', '-Wl,--script='+str(ROOT/'src/ps4/link.x'),
+                '-Wl,--eh-frame-hdr', '-Wl,-z,max-page-size=0x4000', '-L'+str(sdk/'lib'),
+                sdk/'lib/crt1.o']+daemon_objects+daemon_libs+['-o', daemon_elf]
+    if args.production:
+        daemon_link += ['--strip-debug'] if standalone or is_zig else ['-Wl,--strip-debug']
+    run('link daemon ELF', daemon_link)
+    daemon_data = daemon_elf.read_bytes()
+    if daemon_data[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', daemon_data, 16)[0] != 3:
+        raise SystemExit('Unexpected daemon ELF output')
+    report['daemon'] = {'title_id': 'NUEX00003', 'build_id': daemon_build_id, 'sha256': sha(daemon_elf), 'bytes': len(daemon_data)}
     report['exit_import_check'] = application_exit_imports(inspect_elf(elf,sdk=sdk)['imports'])
     data = elf.read_bytes()
     if data[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H',data,18)[0] != 62:
@@ -328,6 +395,13 @@ def package(sdk, output, run, report, archive_notices):
     if data[:4] != bytes.fromhex('4f153d1d') or b'\x7fELF' not in data[:1024]:
         raise SystemExit('Unexpected fake SELF structure')
     report['conversion']=converted_image(output/'psmtp.oelf',stage/'eboot.bin')
+    (stage/'assets/misc').mkdir(parents=True, exist_ok=True)
+    run('convert daemon ELF to elevated fake SELF', [fself,'-in','daemon.elf','-out','daemon.oelf',
+        '-eboot','package/assets/misc/daemon.bin','-paid','0x3800000000000011','-authinfo',DAEMON_AUTHINFO],cwd=output)
+    daemon_self = (stage/'assets/misc/daemon.bin').read_bytes()
+    if daemon_self[:4] != bytes.fromhex('4f153d1d') or b'\x7fELF' not in daemon_self[:1024]:
+        raise SystemExit('Unexpected daemon fake SELF structure')
+    report['daemon_conversion']=converted_image(output/'daemon.oelf',stage/'assets/misc/daemon.bin')
     sfo = stage/'sce_sys/param.sfo'
     if sfo.exists(): sfo.unlink()  # exact generated build file, never user content
     run('create SFO',[pkgtool,'sfo_new',sfo])

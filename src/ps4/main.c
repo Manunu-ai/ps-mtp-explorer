@@ -56,6 +56,7 @@
 #include "usb_download.h"
 #ifndef PSMTP_TEST_EXPLORER
 #include "lan_server.h"
+#include "bg_daemon_client.h"
 #include "viewer.h"
 #include "media_player.h"
 #include "archive_job.h"
@@ -73,6 +74,10 @@ static struct {
     FILE *file,*stream,*scan_file;
     psmtp_work *work;int install_collecting;psmtp_update_job *update_job;
 #ifndef PSMTP_TEST_EXPLORER
+    int daemon_handoff_pending,daemon_active,daemon_unavailable;
+    psmtp_daemon_install_req daemon_req;
+    psmtp_location daemon_return_loc;
+    uint64_t daemon_poll;
     psmtp_media_player *media_player;
     int media_retiring;
     struct {
@@ -996,6 +1001,73 @@ static int shared_controls(uint32_t buttons) {
 static int usb_target_missing(void) {
     return app.target.kind==PSMTP_LOCATION_USB && !(app.usb_mask&(1u<<app.target.slot));
 }
+#ifndef PSMTP_TEST_EXPLORER
+static void daemon_poll_status(uint64_t now){
+    psmtp_daemon_status_info st;
+    if(!app.daemon_active || now<app.daemon_poll || now-app.daemon_poll<2000u)return;
+    app.daemon_poll=now;
+    if(psmtp_daemon_status(&st,app.stream) || !st.running || st.state==PSMTP_DAEMON_STATE_IDLE){
+        app.daemon_active=0;
+        return;
+    }
+    if(st.state==PSMTP_DAEMON_STATE_COMPLETE){
+        app.daemon_active=0;
+        strcpy(app.status,"USB background install complete.");
+        (void)psmtp_notify(app.status,app.stream);
+        return;
+    }
+    if(st.state==PSMTP_DAEMON_STATE_CANCELLED){
+        app.daemon_active=0;
+        strcpy(app.status,"USB background install cancelled.");
+        (void)psmtp_notify(app.status,app.stream);
+        return;
+    }
+    if(st.state==PSMTP_DAEMON_STATE_ERROR){
+        app.daemon_active=0;
+        snprintf(app.status,sizeof(app.status),"USB background install failed (%d).",st.app_error);
+        (void)psmtp_notify(app.status,app.stream);
+        return;
+    }
+    if(st.progress_known && st.total){
+        char done_txt[32],total_txt[32];
+        psmtp_ui_size(done_txt,sizeof(done_txt),st.done);
+        psmtp_ui_size(total_txt,sizeof(total_txt),st.total);
+        snprintf(app.status,sizeof(app.status),"USB BG: %d%% (%s / %s) - %.48s",st.percent,done_txt,total_txt,st.name);
+    }else if(st.name[0]){
+        snprintf(app.status,sizeof(app.status),"USB BG: %s - %.64s",st.state==PSMTP_DAEMON_STATE_STARTING?"Starting":"Installing",st.name);
+    }
+}
+static void capture_daemon_req(psmtp_daemon_install_req *req,const psmtp_op_ref *source,const psmtp_pkg_info *info,int extended){
+    size_t i,used=0;
+    memset(req,0,sizeof(*req));
+    req->vendor_id=source->location.vendor_id;
+    req->product_id=source->location.product_id;
+    req->storage=source->info.storage;
+    req->parent=source->info.parent;
+    req->handle=source->handle;
+    req->size32=source->info.size32;
+    req->exact_size=info->size;
+    req->extended=extended;
+    req->boost=psmtp_stream_boost_get();
+    snprintf(req->name,sizeof(req->name),"%s",source->name);
+    snprintf(req->modified,sizeof(req->modified),"%s",source->info.modified);
+    if(app.phone_current){
+        mtp_navigator *nav=app.phone_current;
+        for(i=1;i<nav->depth && used+1<sizeof(req->path);++i){
+            int w=snprintf(req->path+used,sizeof(req->path)-used,"%s%s",used?"/":"",nav->history[i].folder);
+            if(w<0 || (size_t)w>=sizeof(req->path)-used)break;
+            used+=(size_t)w;
+        }
+        if(nav->depth && used+1<sizeof(req->path)){
+            int w=snprintf(req->path+used,sizeof(req->path)-used,"%s%s",used?"/":"",nav->folder_name);
+            if(w>0 && (size_t)w<sizeof(req->path)-used)used+=(size_t)w;
+        }
+        if(used+1<sizeof(req->path)){
+            (void)snprintf(req->path+used,sizeof(req->path)-used,"%s%s",used?"/":"",source->name);
+        }
+    }
+}
+#endif
 static int poll_devices(int force) {
     if(psmtp_ps4_exit_pending())app.exit_requested=1;
     struct timespec ts={0};uint64_t now;unsigned usb;psmtp_ps4_candidate phones[128]={{0}};size_t n=0;int rc,changed;
@@ -1008,8 +1080,11 @@ static int poll_devices(int force) {
     if(app.media_retiring && !psmtp_media_close_poll(app.media_player,0)){
         app.media_player=NULL;app.media_retiring=0;psmtp_audio_open(app.stream);
     }
-#endif
+    if(app.daemon_active)daemon_poll_status(now);
+    rc=(accessory_owns_usb() || app.daemon_active)?0:psmtp_ps4_poll_devices(phones,&n,force,app.stream);
+#else
     rc=accessory_owns_usb()?0:psmtp_ps4_poll_devices(phones,&n,force,app.stream);
+#endif
     psmtp_audio_status(app.stream);
     if(rc) {
         if(!app.poll_failed) fprintf(app.stream,"stage=device-watch failed status=%d; keeping last phone inventory\n",rc);
@@ -1198,6 +1273,35 @@ static int install_selection(void){
         }
         if(buttons&ORBIS_PAD_BUTTON_CROSS)break;sceKernelUsleep(1000);}
     (void)psmtp_screen_buttons();
+#ifndef PSMTP_TEST_EXPLORER
+    if(source.location.kind==PSMTP_LOCATION_PHONE && task.direct && !app.daemon_unavailable && !app.daemon_active){
+        psmtp_daemon_install_req dreq;
+        capture_daemon_req(&dreq,&source,&info,psmtp_install_phone_extended(session));
+        ui.panel.view=PSMTP_VIEW_INSTALL_PROGRESS;
+        draw_ui(&app.ring,0,"Preparing background USB service...",1,app.scan_status,&ui.panel,NULL);
+        int ensured=psmtp_daemon_ensure(app.stream);
+        if(ensured==2){
+            task.step=3;task.cancel=0;task.previous_rc=0;
+            (void)background_call(&ui,install_background,&task,NULL,copy_progress,0);
+            notice_dialog("USB background busy","Another USB background install is already running.\nCheck PS4 Notifications -> Downloads.");
+            app.copying=0;copy_checkpoint();(void)psmtp_screen_buttons();
+            return 0;
+        }
+        if(ensured==1){
+            task.step=3;task.cancel=0;task.previous_rc=0;
+            (void)background_call(&ui,install_background,&task,NULL,copy_progress,0);
+            if(!session){
+                app.daemon_req=dreq;
+                app.daemon_return_loc=app.target;
+                app.daemon_handoff_pending=1;
+                app.copying=0;copy_checkpoint();(void)psmtp_screen_buttons();
+                return 0;
+            }
+        }else {
+            app.daemon_unavailable=1;
+        }
+    }
+#endif
 run_install:
     if(source.location.kind==PSMTP_LOCATION_PHONE && !task.direct){
         ui.panel.view=PSMTP_VIEW_TRANSFERS;ui.panel.copy_mode=2;ui.panel.phase=MTP_COPY_RECEIVE;ui.panel.total=info.size;ui.panel.done=0;
@@ -2317,7 +2421,11 @@ static int browse(void *unused,mtp_client *client,FILE *out) {
         entry=mtp_nav_selected(nav);
         if((buttons&ORBIS_PAD_BUTTON_CROSS) && (!entry || !mtp_is_folder(&entry->info))) {
             if(entry) {
-                if(psmtp_pkg_name(entry->info.name)){rc=install_selection();if(client->poisoned)break;rc=0;continue;}
+                if(psmtp_pkg_name(entry->info.name)){rc=install_selection();
+#ifndef PSMTP_TEST_EXPLORER
+                    if(app.daemon_handoff_pending)break;
+#endif
+                    if(client->poisoned)break;rc=0;continue;}
                 if(!open_viewer(entry->info.name))properties();rc=0;
                 if(client->poisoned || rc==MTP_DISCONNECTED || rc==MTP_TIMEOUT || rc==MTP_IO) break;
                 rc=0;
@@ -2527,6 +2635,17 @@ int main(void) {
     if(rc) fprintf(app.stream,"stage=storage-ready status=%d errno=%d; copy container preparation failed, check storage-prepare/output-access\n",rc,errno);
     copy_checkpoint();
     app.usb_mask=psmtp_local_usb_scan(app.stream);psmtp_locations_build(&app.locations,NULL,0,app.usb_mask);
+#ifndef PSMTP_TEST_EXPLORER
+    {
+        psmtp_daemon_status_info dst;
+        if(!psmtp_daemon_status(&dst,app.stream) && dst.running &&
+           (dst.state==PSMTP_DAEMON_STATE_STARTING || dst.state==PSMTP_DAEMON_STATE_INSTALLING)){
+            app.daemon_active=1;app.daemon_poll=ui_now();
+            app.initial_launch=0;app.refresh_requested=0;
+            strcpy(app.status,"USB background install in progress...");
+        }
+    }
+#endif
     while(!app.exit_requested && !psmtp_ps4_exit_pending()) {
         if(psmtp_lifecycle_background()){psmtp_screen_submit_done();sceKernelUsleep(10000);continue;}
         psmtp_console_selection panel={0};
@@ -2542,6 +2661,19 @@ int main(void) {
             }
         }
         if(app.refresh_requested || (app.switch_requested && app.target.kind==PSMTP_LOCATION_PHONE)) {
+#ifndef PSMTP_TEST_EXPLORER
+            if(app.daemon_active){
+                if(app.switch_requested && app.target.kind==PSMTP_LOCATION_PHONE){
+                    app.switch_requested=0;
+                    internal_fallback(local,"Phone is busy with USB background install.");
+                }else {
+                    app.refresh_requested=0;
+                    app.usb_mask=psmtp_local_usb_scan(app.stream);
+                    psmtp_locations_build(&app.locations,NULL,0,app.usb_mask);
+                }
+                continue;
+            }
+#endif
             psmtp_ps4_options options={0};int connecting=app.initial_launch || (app.switch_requested && app.target.kind==PSMTP_LOCATION_PHONE);
             app.refresh_requested=app.switch_requested=0;
             options.communicate=connecting;options.names=1;options.choose_device=choose;options.devices=devices;options.browse=browse;
@@ -2550,6 +2682,27 @@ int main(void) {
             if(!psmtp_screen_pad_ready()) {app.exit_requested=1;break;}
             rc=psmtp_ps4_diagnose(&options,app.stream);
 #ifndef PSMTP_TEST_EXPLORER
+            if(app.daemon_handoff_pending){
+                psmtp_daemon_reply dreply;
+                psmtp_console_selection dp={0};
+                app.daemon_handoff_pending=0;
+                (void)psmtp_ps4_usb_suspend(app.stream);
+                dp.view=PSMTP_VIEW_HOME;
+                draw_ui(&app.ring,0,"Starting USB background install...",1,app.scan_status,&dp,NULL);
+                if(!psmtp_daemon_start_install(&app.daemon_req,&dreply,app.stream)){
+                    app.daemon_active=1;app.daemon_poll=ui_now();
+                    (void)psmtp_notify("USB background install started. Close PSMTP to play.",app.stream);
+                    notice_dialog("Sent to PS4 Downloads","Direct USB background install started.\nYou can close PS MTP Explorer Next and play a game.\nKeep the USB cable connected until complete.\nCheck PS4 Notifications -> Downloads for progress.");
+                    internal_fallback(local,"USB background install running. Keep cable connected.");
+                }else {
+                    char dmsg[256];
+                    app.daemon_unavailable=1;
+                    snprintf(dmsg,sizeof(dmsg),"Background service error (%d, 0x%08x).\n%s\n\nReopen the phone PKG to use in-app Direct mode.",dreply.app_error,dreply.native_error,dreply.error[0]?dreply.error:"USB handoff unavailable.");
+                    notice_dialog("Background USB unavailable",dmsg);
+                    app.target=app.daemon_return_loc;app.switch_requested=1;
+                }
+                continue;
+            }
             if(!app.switch_requested)app.media_return.pending=0;
 #endif
             if(app.paste_pending) {app.paste_pending=0;app.target=app.paste_location;strcpy(app.resume_path,app.paste_path);app.switch_requested=1;strcpy(app.status,"Source phone unavailable. Nothing was pasted or removed.");}

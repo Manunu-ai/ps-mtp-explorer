@@ -14,7 +14,7 @@ import struct
 from inspect_ps4 import fake_self
 
 RUNTIME_FILES = ('sce_module/libSceFios2.prx', 'sce_module/libc.prx')
-PACKAGE_FILES = ('eboot.bin', 'LICENSES.txt', 'sce_sys/param.sfo', 'sce_sys/icon0.png',
+PACKAGE_FILES = ('eboot.bin', 'assets/misc/daemon.bin', 'LICENSES.txt', 'sce_sys/param.sfo', 'sce_sys/icon0.png',
                  'sce_sys/about/right.sprx') + RUNTIME_FILES
 
 

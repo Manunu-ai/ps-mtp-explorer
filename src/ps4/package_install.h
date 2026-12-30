@@ -38,6 +38,7 @@ typedef struct {
     uint64_t required_fast;
 } psmtp_install_plan;
 int psmtp_install_can_phone_direct(const psmtp_install_session *);
+int psmtp_install_phone_extended(const psmtp_install_session *);
 int psmtp_install_can_handoff(const psmtp_install_session *);
 int psmtp_install_is_remote(const psmtp_install_session *);
 int psmtp_install_is_owned(const psmtp_install_session *);
