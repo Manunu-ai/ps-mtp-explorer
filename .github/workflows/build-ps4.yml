@@ -68,6 +68,8 @@ jobs:
           cmake --build build-host
 
       - name: Build, inspect, and audit production PS4 PKG
+        env:
+          DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1'
         run: |
           CC_BIN="$(which clang-18)"
           LD_BIN="$(which ld.lld-18)"

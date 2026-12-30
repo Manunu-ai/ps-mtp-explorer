@@ -1276,10 +1276,11 @@ static int install_selection(void){
 #ifndef PSMTP_TEST_EXPLORER
     if(source.location.kind==PSMTP_LOCATION_PHONE && task.direct && !app.daemon_unavailable && !app.daemon_active){
         psmtp_daemon_install_req dreq;
+        char derr[256]="";
         capture_daemon_req(&dreq,&source,&info,psmtp_install_phone_extended(session));
         ui.panel.view=PSMTP_VIEW_INSTALL_PROGRESS;
         draw_ui(&app.ring,0,"Preparing background USB service...",1,app.scan_status,&ui.panel,NULL);
-        int ensured=psmtp_daemon_ensure(app.stream);
+        int ensured=psmtp_daemon_ensure(app.stream,derr,sizeof(derr));
         if(ensured==2){
             task.step=3;task.cancel=0;task.previous_rc=0;
             (void)background_call(&ui,install_background,&task,NULL,copy_progress,0);
@@ -1298,7 +1299,10 @@ static int install_selection(void){
                 return 0;
             }
         }else {
+            char msg[320];
             app.daemon_unavailable=1;
+            snprintf(msg,sizeof(msg),"%s\n\nFalling back to in-app Direct mode.\nKeep PS MTP Explorer Next open.",derr[0]?derr:"Daemon setup failed.");
+            notice_dialog("Background USB unavailable",msg);
         }
     }
 #endif

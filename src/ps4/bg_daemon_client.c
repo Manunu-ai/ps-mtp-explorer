@@ -11,6 +11,7 @@
 #include "monotonic.h"
 #include "optional_module.h"
 #include "psmtp/mtp.h"
+#include "../../third_party/libjbc/libjbc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -248,7 +249,7 @@ static int remount_system(int rw) {
     iov_add(iov, &n, "dirmask", "511");
     iov_add(iov, &n, "mask", "511");
     uint64_t flags = UINT64_C(0x10000) | (rw ? UINT64_C(0) : UINT64_C(1));
-    return psmtp_nmount_sys(iov, (uint64_t)n, flags) == 0 ? 0 : -1;
+    return (int)psmtp_nmount_sys(iov, (uint64_t)n, flags);
 }
 
 static int64_t file_size_of(const char *path) {
@@ -372,11 +373,12 @@ static int wait_daemon(int want_up, unsigned ms) {
     return 0;
 }
 
-int psmtp_daemon_ensure(FILE *log) {
+int psmtp_daemon_ensure(FILE *log, char *err_out, size_t err_cap) {
     psmtp_daemon_status_info st;
     const char *src;
-    int attempt;
+    int attempt, last_launch = 0;
     (void)log;
+    if (err_out && err_cap) err_out[0] = 0;
     (void)psmtp_daemon_status(&st, log);
     if (st.running && st.build_match) {
         return (st.state == PSMTP_DAEMON_STATE_STARTING || st.state == PSMTP_DAEMON_STATE_INSTALLING) ? 2 : 1;
@@ -387,24 +389,60 @@ int psmtp_daemon_ensure(FILE *log) {
         (void)wait_daemon(0, 8000u);
     }
     src = find_daemon_src();
-    if (!src) return 0;
+    if (!src) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "daemon.bin missing (app0/pfsmnt)");
+        return 0;
+    }
     if (!files_equal(src, PSMTP_DAEMON_DIR "/eboot.bin") ||
         file_size_of(PSMTP_DAEMON_DIR "/sce_sys/param.sfo") <= 0) {
-        if (remount_system(1)) return 0;
-        (void)mkdir(PSMTP_DAEMON_DIR, 0777);
-        (void)mkdir(PSMTP_DAEMON_DIR "/sce_sys", 0777);
-        int ok = !put_file_atomic(src, PSMTP_DAEMON_DIR "/eboot.bin");
-        if (file_size_of(PSMTP_DAEMON_DIR "/sce_sys/param.sfo") <= 0) {
-            ok = ok && !copy_file_raw("/system/vsh/app/NPXS21007/sce_sys/param.sfo",
-                                      PSMTP_DAEMON_DIR "/sce_sys/param.sfo");
+        jbc_cred saved, root;
+        int elevated = 0, mnt_rc = 0, ok = 0, copy_err = 0, sfo_err = 0;
+        memset(&saved, 0, sizeof(saved));
+        if (jbc_get_cred(&saved)) {
+            if (err_out && err_cap) snprintf(err_out, err_cap, "jbc_get_cred failed (uid=%u)", (unsigned)getuid());
+            return 0;
         }
-        (void)remount_system(0);
-        if (!ok) return 0;
+        if (saved.uid != 0) {
+            root = saved;
+            root.uid = root.ruid = root.svuid = root.rgid = root.svgid = 0;
+            if (jbc_set_cred(&root)) {
+                if (err_out && err_cap) snprintf(err_out, err_cap, "jbc_set_cred(root) failed (uid=%u)", (unsigned)saved.uid);
+                return 0;
+            }
+            elevated = 1;
+        }
+        mnt_rc = remount_system(1);
+        if (!mnt_rc) {
+            (void)mkdir(PSMTP_DAEMON_DIR, 0777);
+            (void)mkdir(PSMTP_DAEMON_DIR "/sce_sys", 0777);
+            errno = 0;
+            ok = !put_file_atomic(src, PSMTP_DAEMON_DIR "/eboot.bin");
+            if (!ok) copy_err = errno;
+            if (file_size_of(PSMTP_DAEMON_DIR "/sce_sys/param.sfo") <= 0) {
+                errno = 0;
+                if (copy_file_raw("/system/vsh/app/NPXS21007/sce_sys/param.sfo",
+                                  PSMTP_DAEMON_DIR "/sce_sys/param.sfo")) {
+                    sfo_err = errno;
+                    ok = 0;
+                }
+            }
+            (void)remount_system(0);
+        }
+        if (elevated) (void)jbc_set_cred(&saved);
+        if (mnt_rc) {
+            if (err_out && err_cap) snprintf(err_out, err_cap, "remount /system rw failed (rc=%d, uid=%u)", mnt_rc, (unsigned)saved.uid);
+            return 0;
+        }
+        if (!ok) {
+            if (err_out && err_cap) snprintf(err_out, err_cap, "copy daemon failed (eboot_errno=%d sfo_errno=%d)", copy_err, sfo_err);
+            return 0;
+        }
     }
     for (attempt = 0; attempt < 2; ++attempt) {
-        (void)lnc_launch_daemon();
+        last_launch = lnc_launch_daemon();
         if (wait_daemon(1, 10000u)) return 1;
     }
+    if (err_out && err_cap) snprintf(err_out, err_cap, "daemon launch timeout (lnc=0x%08x)", (unsigned)last_launch);
     return 0;
 }
 
