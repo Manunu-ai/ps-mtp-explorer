@@ -1012,8 +1012,8 @@ static void daemon_poll_status(uint64_t now){
     }
     if(st.state==PSMTP_DAEMON_STATE_COMPLETE){
         app.daemon_active=0;
-        strcpy(app.status,"USB background install complete.");
-        (void)psmtp_notify(app.status,app.stream);
+        strcpy(app.status,app.media_return.pending?"USB background install complete. Open phone to resume folder.":"USB background install complete.");
+        (void)psmtp_notify("USB background install complete.",app.stream);
         return;
     }
     if(st.state==PSMTP_DAEMON_STATE_CANCELLED){
@@ -1041,6 +1041,16 @@ static void daemon_poll_status(uint64_t now){
     }else if(st.name[0]){
         snprintf(app.status,sizeof(app.status),"USB BG: %s - %.64s",st.state==PSMTP_DAEMON_STATE_STARTING?"Starting":"Installing",st.name);
     }
+}
+static void save_media_return(const mtp_navigator *nav,const char *name){
+    if(!nav || !nav->identity_valid || !nav->storage_count || nav->storage_index>=nav->storage_count || nav->depth>MTP_NAV_DEPTH)return;
+    app.media_return.pending=1;
+    memcpy(app.media_return.identity,nav->device_identity,32);
+    app.media_return.storage=nav->storages[nav->storage_index];
+    app.media_return.depth=nav->depth;
+    for(size_t i=0;i<nav->depth;++i)
+        snprintf(app.media_return.names[i],sizeof(app.media_return.names[i]),"%s",i+1<nav->depth?nav->history[i+1].folder:nav->folder_name);
+    snprintf(app.media_return.names[nav->depth],sizeof(app.media_return.names[nav->depth]),"%s",name?name:"");
 }
 static void capture_daemon_req(psmtp_daemon_install_req *req,const psmtp_op_ref *source,const psmtp_pkg_info *info,int extended){
     size_t i,used=0;
@@ -1313,6 +1323,7 @@ static int install_selection(void){
             task.step=3;task.cancel=0;task.previous_rc=0;
             (void)background_call(&ui,install_background,&task,NULL,copy_progress,0);
             if(!session){
+                save_media_return(app.phone_current,source.name);
                 app.daemon_req=dreq;
                 app.daemon_return_loc=app.target;
                 app.daemon_handoff_pending=1;
@@ -1921,13 +1932,7 @@ static int open_viewer(const char *name){
          * Only carry names across the reset; a fresh session can assign new handles. */
         mtp_navigator *nav=app.phone_current;
         app.switch_requested=1;
-        app.media_return.pending=nav->identity_valid;
-        memcpy(app.media_return.identity,nav->device_identity,32);
-        app.media_return.storage=nav->storages[nav->storage_index];
-        app.media_return.depth=nav->depth;
-        for(size_t i=0;i<nav->depth;++i)
-            strcpy(app.media_return.names[i],i+1<nav->depth?nav->history[i+1].folder:nav->folder_name);
-        strcpy(app.media_return.names[nav->depth],viewer.source.name);
+        save_media_return(nav,viewer.source.name);
     }
     psmtp_viewer_close(&viewer);app.preview_pause=0;
     if(rc && rc!=MTP_CANCELLED)notice_dialog("Could not open file",rc==MTP_LIMIT?"The file exceeds the viewer's size limit.":
@@ -2729,7 +2734,7 @@ int main(void) {
                 }
                 continue;
             }
-            if(!app.switch_requested)app.media_return.pending=0;
+            if(connecting && !app.switch_requested && !app.daemon_active && !app.daemon_handoff_pending)app.media_return.pending=0;
 #endif
             if(app.paste_pending) {app.paste_pending=0;app.target=app.paste_location;strcpy(app.resume_path,app.paste_path);app.switch_requested=1;strcpy(app.status,"Source phone unavailable. Nothing was pasted or removed.");}
             fprintf(app.stream,"stage=device-cycle status=%d\n",rc);copy_checkpoint();app.initial_launch=0;
