@@ -24,6 +24,7 @@
 #define PSMTP_DAEMON_MODIFIED_MAX 64u
 #define PSMTP_DAEMON_PATH_MAX 1024u
 #define PSMTP_DAEMON_ERR_MAX 192u
+#define PSMTP_DAEMON_QUEUE_MAX 32u
 
 enum {
     PSMTP_DAEMON_STATE_IDLE = 0,
@@ -45,13 +46,14 @@ typedef struct {
 } psmtp_daemon_install_req;
 
 typedef struct {
-    int ok, busy, task, app_error;
+    int ok, busy, queued, queue_pos, queue_total, task, app_error;
     uint32_t native_error;
     char error[PSMTP_DAEMON_ERR_MAX];
 } psmtp_daemon_reply;
 
 typedef struct {
     int running, build_match, state, task, percent, progress_known, preparing, app_error;
+    int queue_pos, queue_total, queue_failed;
     uint32_t native_error;
     uint64_t done, total;
     char build[40], name[PSMTP_DAEMON_NAME_MAX], error[PSMTP_DAEMON_ERR_MAX];

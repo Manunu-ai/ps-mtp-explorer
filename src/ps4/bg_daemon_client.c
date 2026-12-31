@@ -223,6 +223,9 @@ int psmtp_daemon_status(psmtp_daemon_status_info *out, FILE *log) {
     if (psmtp_daemon_kv_value(body, "total", tmp, sizeof(tmp))) out->total = cli_parse_u64(tmp);
     if (psmtp_daemon_kv_value(body, "app_error", tmp, sizeof(tmp))) out->app_error = cli_parse_i32(tmp);
     if (psmtp_daemon_kv_value(body, "native_error", tmp, sizeof(tmp))) out->native_error = cli_parse_hex32(tmp);
+    if (psmtp_daemon_kv_value(body, "queue_pos", tmp, sizeof(tmp))) out->queue_pos = cli_parse_i32(tmp);
+    if (psmtp_daemon_kv_value(body, "queue_total", tmp, sizeof(tmp))) out->queue_total = cli_parse_i32(tmp);
+    if (psmtp_daemon_kv_value(body, "queue_failed", tmp, sizeof(tmp))) out->queue_failed = cli_parse_i32(tmp);
     if (psmtp_daemon_kv_value(body, "name", tmp, sizeof(tmp))) (void)psmtp_daemon_hex_decode(tmp, out->name, sizeof(out->name));
     if (psmtp_daemon_kv_value(body, "error", tmp, sizeof(tmp))) (void)psmtp_daemon_hex_decode(tmp, out->error, sizeof(out->error));
     return 0;
@@ -543,6 +546,9 @@ int psmtp_daemon_start_install(const psmtp_daemon_install_req *req, psmtp_daemon
     }
     if (psmtp_daemon_kv_value(resp, "ok", tmp, sizeof(tmp))) reply->ok = cli_parse_i32(tmp) != 0;
     if (psmtp_daemon_kv_value(resp, "busy", tmp, sizeof(tmp))) reply->busy = cli_parse_i32(tmp) != 0;
+    if (psmtp_daemon_kv_value(resp, "queued", tmp, sizeof(tmp))) reply->queued = cli_parse_i32(tmp) != 0;
+    if (psmtp_daemon_kv_value(resp, "queue_pos", tmp, sizeof(tmp))) reply->queue_pos = cli_parse_i32(tmp);
+    if (psmtp_daemon_kv_value(resp, "queue_total", tmp, sizeof(tmp))) reply->queue_total = cli_parse_i32(tmp);
     if (psmtp_daemon_kv_value(resp, "task", tmp, sizeof(tmp))) reply->task = cli_parse_i32(tmp);
     if (psmtp_daemon_kv_value(resp, "app_error", tmp, sizeof(tmp))) reply->app_error = cli_parse_i32(tmp);
     if (psmtp_daemon_kv_value(resp, "native_error", tmp, sizeof(tmp))) reply->native_error = cli_parse_hex32(tmp);

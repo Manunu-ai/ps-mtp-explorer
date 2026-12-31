@@ -60,7 +60,10 @@ static struct {
     char name[PSMTP_DAEMON_NAME_MAX];
     char error[PSMTP_DAEMON_ERR_MAX];
     int start_done, start_ok, browse_entered;
+    int need_reconnect, fatal_stop;
+    unsigned q_head, q_count, q_total, q_pos, q_failed;
     psmtp_daemon_install_req req;
+    psmtp_daemon_install_req queue[PSMTP_DAEMON_QUEUE_MAX];
     OrbisPthread worker;
     int worker_started;
 } g_job;
@@ -257,18 +260,32 @@ static int resolve_phone_pkg(mtp_client *client, psmtp_op_ref *ref) {
     return 0;
 }
 
+static int bg_pop_next_locked(void) {
+    if (!g_job.q_count) return 0;
+    g_job.req = g_job.queue[g_job.q_head];
+    g_job.q_head = (g_job.q_head + 1u) % PSMTP_DAEMON_QUEUE_MAX;
+    --g_job.q_count;
+    ++g_job.q_pos;
+    g_job.task = -1;
+    g_job.percent = 0;
+    g_job.progress_known = 0;
+    g_job.preparing = 0;
+    g_job.done = 0;
+    g_job.total = g_job.req.exact_size;
+    g_job.app_error = 0;
+    g_job.native_error = 0;
+    g_job.error[0] = 0;
+    snprintf(g_job.name, sizeof(g_job.name), "%s", g_job.req.name);
+    __atomic_store_n(&g_boost, g_job.req.boost != 0, __ATOMIC_RELEASE);
+    return 1;
+}
+
 static int bg_browse(void *unused, mtp_client *client, FILE *out) {
     mtp_device_info *device;
-    psmtp_op_ref ref;
-    psmtp_pkg_info pkg_info;
-    psmtp_install_session *session = NULL;
-    psmtp_install_report report;
-    uint32_t native_err = 0;
-    int rc, close_rc;
+    int rc, close_rc, first_item = 1;
     (void)unused;
     __atomic_store_n(&g_job.browse_entered, 1, __ATOMIC_RELEASE);
-    memset(&pkg_info, 0, sizeof(pkg_info));
-    memset(&report, 0, sizeof(report));
+    __atomic_store_n(&g_job.need_reconnect, 0, __ATOMIC_RELEASE);
     device = malloc(sizeof(*device));
     if (!device) {
         bg_signal_start(0, -1, MTP_MEMORY, 0, "Out of memory opening MTP");
@@ -289,119 +306,263 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
         bg_signal_start(0, -1, rc, 0, emsg);
         return rc;
     }
-    rc = resolve_phone_pkg(client, &ref);
-    if (rc) {
-        char emsg[PSMTP_DAEMON_ERR_MAX];
-        snprintf(emsg, sizeof(emsg), "PKG not found on USB phone (h=%u op=%04x resp=%04x)", (unsigned)g_job.req.handle, client->last_op, client->response);
-        bg_signal_start(0, -1, rc, 0, emsg);
-        return rc;
-    }
-    rc = psmtp_install_prepare(&session, &ref, client, &pkg_info, out);
-    if (rc) {
-        bg_signal_start(0, -1, rc, 0, "PKG inspect failed");
-        return rc;
-    }
-    if (!psmtp_install_can_phone_direct(session)) {
-        (void)psmtp_install_close_session(&session, 0, &native_err);
-        bg_signal_start(0, -1, MTP_UNSUPPORTED, 0, "Phone lacks MTP partial reads");
-        return MTP_UNSUPPORTED;
-    }
-    rc = psmtp_install_phone_direct(session, daemon_control, NULL);
-    if (rc) {
-        (void)psmtp_install_close_session(&session, 0, &native_err);
-        bg_signal_start(0, -1, rc, native_err, "Direct transport setup failed");
-        return rc;
-    }
-    rc = psmtp_install_begin(session, 1);
-    if (rc) {
-        psmtp_install_failure fail;
-        char emsg[PSMTP_DAEMON_ERR_MAX];
-        psmtp_install_get_failure(session, rc, &fail);
-        native_err = fail.native_error ? fail.native_error : psmtp_install_native_error(session);
-        (void)psmtp_install_close_session(&session, 1, &native_err);
-        snprintf(emsg, sizeof(emsg), "%s p=%d %s",
-                 psmtp_install_step_name(fail.step), fail.patch, psmtp_install_daemon_diag());
-        bg_signal_start(0, -1, rc, native_err, emsg);
-        return rc;
-    }
-    if (!psmtp_install_poll(session, &report)) {
-        if (!psmtp_sync_lock(&g_job.lock)) {
-            g_job.done = report.done;
-            g_job.total = report.total ? report.total : pkg_info.size;
-            g_job.percent = report.percent;
-            g_job.progress_known = report.progress_known;
-            g_job.preparing = report.preparing;
-            psmtp_sync_unlock(&g_job.lock);
-        }
-    }
-    int last_percent = 0, install_complete = 0;
-    const char *last_step = "progress";
-    bg_signal_start(1, report.task, 0, 0, "");
-    (void)psmtp_notify("USB background install started. Close PSMTP to play.", out);
     for (;;) {
-        if (psmtp_daemon_stopping()) { rc = MTP_CANCELLED; break; }
-        rc = psmtp_install_poll(session, &report);
-        if (rc) {
-            native_err = report.native_error ? report.native_error : psmtp_install_native_error(session);
-            if (report.failure.step || report.failure.native_error || report.failure.app_error)
-                last_step = psmtp_install_step_name(report.failure.step);
-            else if (report.source_error)
-                last_step = "usb";
-            if (report.percent > last_percent) last_percent = report.percent;
-            break;
-        }
-        if (report.progress_known) last_percent = report.percent;
+        psmtp_op_ref ref;
+        psmtp_pkg_info pkg_info;
+        psmtp_install_session *session = NULL;
+        psmtp_install_report report;
+        uint32_t native_err = 0;
+        int last_percent = 0, install_complete = 0, fatal_err = 0;
+        const char *last_step = "progress";
+        unsigned cur_pos = 1, cur_total = 1;
+        char emsg[PSMTP_DAEMON_ERR_MAX];
+        emsg[0] = 0;
+        memset(&pkg_info, 0, sizeof(pkg_info));
+        memset(&report, 0, sizeof(report));
         if (!psmtp_sync_lock(&g_job.lock)) {
-            g_job.done = report.done;
-            g_job.total = report.total ? report.total : pkg_info.size;
-            g_job.percent = report.percent;
-            g_job.progress_known = report.progress_known;
-            g_job.preparing = report.preparing;
-            g_job.task = report.task;
+            cur_pos = g_job.q_pos ? g_job.q_pos : 1u;
+            cur_total = g_job.q_total ? g_job.q_total : 1u;
             psmtp_sync_unlock(&g_job.lock);
         }
-        if (report.complete) { install_complete = 1; break; }
-        sceKernelUsleep((report.percent >= 95 || (report.total && report.done >= report.total)) ? 250000u : 1000000u);
-    }
-    close_rc = psmtp_install_close_session(&session, !install_complete, &native_err);
-    /* A slow/timed-out HTTP bridge teardown after BGFT reported 100% complete
-     * must never turn a finished installation into a failure. */
-    if (!install_complete && !rc && close_rc) {
-        rc = close_rc;
-        last_step = "close";
-    }
-    if (!psmtp_sync_lock(&g_job.lock)) {
-        if (install_complete) {
-            rc = 0;
-            g_job.state = PSMTP_DAEMON_STATE_COMPLETE;
-            g_job.percent = 100;
-            g_job.progress_known = 1;
-            g_job.error[0] = 0;
-        } else if (rc == MTP_CANCELLED) {
-            g_job.state = PSMTP_DAEMON_STATE_CANCELLED;
-            bg_set_error_locked(rc, native_err, "Cancelled");
-        } else {
-            char emsg[PSMTP_DAEMON_ERR_MAX];
-            snprintf(emsg, sizeof(emsg), "%s rc=%d nat=0x%08x %d%%", last_step, rc, native_err, last_percent);
-            g_job.state = PSMTP_DAEMON_STATE_ERROR;
-            bg_set_error_locked(rc, native_err, emsg);
+        rc = resolve_phone_pkg(client, &ref);
+        if (rc) {
+            last_step = "resolve";
+            snprintf(emsg, sizeof(emsg), "PKG not found on USB phone (h=%u op=%04x resp=%04x)", (unsigned)g_job.req.handle, client->last_op, client->response);
+            goto item_setup_failed;
         }
-        psmtp_sync_unlock(&g_job.lock);
+        rc = psmtp_install_prepare(&session, &ref, client, &pkg_info, out);
+        if (rc) {
+            last_step = "inspect";
+            snprintf(emsg, sizeof(emsg), "PKG inspect failed (%d)", rc);
+            goto item_setup_failed;
+        }
+        if (!psmtp_install_can_phone_direct(session)) {
+            (void)psmtp_install_close_session(&session, 0, &native_err);
+            rc = MTP_UNSUPPORTED;
+            last_step = "direct";
+            snprintf(emsg, sizeof(emsg), "Phone lacks MTP partial reads");
+            goto item_setup_failed;
+        }
+        rc = psmtp_install_phone_direct(session, daemon_control, NULL);
+        if (rc) {
+            (void)psmtp_install_close_session(&session, 0, &native_err);
+            last_step = "direct";
+            snprintf(emsg, sizeof(emsg), "Direct transport setup failed (%d)", rc);
+            goto item_setup_failed;
+        }
+        rc = psmtp_install_begin(session, 1);
+        if (rc) {
+            psmtp_install_failure fail;
+            psmtp_install_get_failure(session, rc, &fail);
+            native_err = fail.native_error ? fail.native_error : psmtp_install_native_error(session);
+            (void)psmtp_install_close_session(&session, 1, &native_err);
+            last_step = psmtp_install_step_name(fail.step);
+            snprintf(emsg, sizeof(emsg), "%s p=%d %s", last_step, fail.patch, psmtp_install_daemon_diag());
+            goto item_setup_failed;
+        }
+        if (!psmtp_install_poll(session, &report)) {
+            if (!psmtp_sync_lock(&g_job.lock)) {
+                g_job.done = report.done;
+                g_job.total = report.total ? report.total : pkg_info.size;
+                g_job.percent = report.percent;
+                g_job.progress_known = report.progress_known;
+                g_job.preparing = report.preparing;
+                psmtp_sync_unlock(&g_job.lock);
+            }
+        }
+        if (first_item) {
+            bg_signal_start(1, report.task, 0, 0, "");
+            first_item = 0;
+        }
+        if (!psmtp_sync_lock(&g_job.lock)) {
+            cur_pos = g_job.q_pos ? g_job.q_pos : 1u;
+            cur_total = g_job.q_total ? g_job.q_total : 1u;
+            psmtp_sync_unlock(&g_job.lock);
+        }
+        if (cur_total > 1u) {
+            char smsg[128];
+            snprintf(smsg, sizeof(smsg), "USB BG queue %u/%u started. Close PSMTP to play.", cur_pos, cur_total);
+            (void)psmtp_notify(smsg, out);
+        } else {
+            (void)psmtp_notify("USB background install started. Close PSMTP to play.", out);
+        }
+        for (;;) {
+            if (psmtp_daemon_stopping()) { rc = MTP_CANCELLED; break; }
+            rc = psmtp_install_poll(session, &report);
+            if (rc) {
+                native_err = report.native_error ? report.native_error : psmtp_install_native_error(session);
+                if (report.failure.step || report.failure.native_error || report.failure.app_error)
+                    last_step = psmtp_install_step_name(report.failure.step);
+                else if (report.source_error)
+                    last_step = "usb";
+                if (report.percent > last_percent) last_percent = report.percent;
+                break;
+            }
+            if (report.progress_known) last_percent = report.percent;
+            if (!psmtp_sync_lock(&g_job.lock)) {
+                g_job.done = report.done;
+                g_job.total = report.total ? report.total : pkg_info.size;
+                g_job.percent = report.percent;
+                g_job.progress_known = report.progress_known;
+                g_job.preparing = report.preparing;
+                g_job.task = report.task;
+                psmtp_sync_unlock(&g_job.lock);
+            }
+            if (report.complete) { install_complete = 1; break; }
+            sceKernelUsleep((report.percent >= 95 || (report.total && report.done >= report.total)) ? 250000u : 1000000u);
+        }
+        close_rc = psmtp_install_close_session(&session, !install_complete, &native_err);
+        /* A slow/timed-out HTTP bridge teardown after BGFT reported 100% complete
+         * must never turn a finished installation into a failure. */
+        if (!install_complete && !rc && close_rc) {
+            rc = close_rc;
+            last_step = "close";
+        }
+        if (!install_complete) {
+            snprintf(emsg, sizeof(emsg), "%s rc=%d nat=0x%08x %d%%", last_step, rc, native_err, last_percent);
+        }
+    item_setup_failed:
+        if (!install_complete && first_item) {
+            int more = 0;
+            if (rc == MTP_CANCELLED || rc == MTP_NO_SPACE || rc == MTP_DISCONNECTED || client->poisoned) {
+                fatal_err = 1;
+            }
+            if (!psmtp_sync_lock(&g_job.lock)) {
+                more = (!fatal_err && g_job.q_count > 0);
+                psmtp_sync_unlock(&g_job.lock);
+            }
+            if (!more) {
+                bg_signal_start(0, -1, rc, native_err, emsg);
+                if (!psmtp_sync_lock(&g_job.lock)) {
+                    g_job.q_count = 0;
+                    g_job.fatal_stop = fatal_err;
+                    if (rc == MTP_CANCELLED) {
+                        g_job.state = PSMTP_DAEMON_STATE_CANCELLED;
+                        bg_set_error_locked(rc, native_err, "Cancelled");
+                    } else {
+                        g_job.state = PSMTP_DAEMON_STATE_ERROR;
+                        bg_set_error_locked(rc, native_err, emsg);
+                    }
+                    psmtp_sync_unlock(&g_job.lock);
+                }
+                if (rc == MTP_CANCELLED) (void)psmtp_notify("USB background install stopped.", out);
+                else {
+                    char nmsg[192];
+                    snprintf(nmsg, sizeof(nmsg), "USB background install failed (%s %d 0x%08x %d%%).",
+                             last_step, rc, native_err, last_percent);
+                    (void)psmtp_notify(nmsg, out);
+                }
+                return rc;
+            }
+            /* First item failed softly while more queued items remain: unblock caller. */
+            bg_signal_start(1, -1, 0, 0, "");
+            first_item = 0;
+        }
+        if (psmtp_daemon_stopping() || rc == MTP_CANCELLED) {
+            if (!psmtp_sync_lock(&g_job.lock)) {
+                g_job.q_count = 0;
+                g_job.fatal_stop = 1;
+                g_job.state = PSMTP_DAEMON_STATE_CANCELLED;
+                bg_set_error_locked(MTP_CANCELLED, native_err, "Cancelled");
+                psmtp_sync_unlock(&g_job.lock);
+            }
+            (void)psmtp_notify("USB background install stopped.", out);
+            return MTP_CANCELLED;
+        }
+        if (!install_complete) {
+            int stop_all = (rc == MTP_NO_SPACE || rc == MTP_DISCONNECTED);
+            if (!stop_all && !psmtp_sync_lock(&g_job.lock)) {
+                ++g_job.q_failed;
+                cur_pos = g_job.q_pos ? g_job.q_pos : 1u;
+                cur_total = g_job.q_total ? g_job.q_total : 1u;
+                psmtp_sync_unlock(&g_job.lock);
+            }
+            if (stop_all) {
+                if (!psmtp_sync_lock(&g_job.lock)) {
+                    ++g_job.q_failed;
+                    cur_pos = g_job.q_pos ? g_job.q_pos : 1u;
+                    cur_total = g_job.q_total ? g_job.q_total : 1u;
+                    g_job.q_count = 0;
+                    g_job.fatal_stop = 1;
+                    g_job.state = PSMTP_DAEMON_STATE_ERROR;
+                    bg_set_error_locked(rc, native_err, emsg);
+                    psmtp_sync_unlock(&g_job.lock);
+                }
+                char nmsg[192];
+                if (cur_total > 1u)
+                    snprintf(nmsg, sizeof(nmsg), "USB BG queue %u/%u failed (%s %d 0x%08x %d%%).",
+                             cur_pos, cur_total, last_step, rc, native_err, last_percent);
+                else
+                    snprintf(nmsg, sizeof(nmsg), "USB background install failed (%s %d 0x%08x %d%%).",
+                             last_step, rc, native_err, last_percent);
+                (void)psmtp_notify(nmsg, out);
+                return rc;
+            }
+        }
+        /* Check if more items are queued before exiting the USB session. */
+        int has_next = 0;
+        unsigned failed_cnt = 0;
+        if (!psmtp_sync_lock(&g_job.lock)) {
+            cur_pos = g_job.q_pos ? g_job.q_pos : 1u;
+            cur_total = g_job.q_total ? g_job.q_total : 1u;
+            failed_cnt = g_job.q_failed;
+            if (g_job.q_count > 0 && !psmtp_daemon_stopping()) {
+                has_next = bg_pop_next_locked();
+            } else {
+                if (install_complete && failed_cnt == 0) {
+                    g_job.state = PSMTP_DAEMON_STATE_COMPLETE;
+                    g_job.percent = 100;
+                    g_job.progress_known = 1;
+                    g_job.error[0] = 0;
+                } else if (cur_total > 1u && failed_cnt < cur_total) {
+                    g_job.state = PSMTP_DAEMON_STATE_COMPLETE;
+                    g_job.percent = 100;
+                    g_job.progress_known = 1;
+                    snprintf(emsg, sizeof(emsg), "%u/%u ok, %u failed", cur_total - failed_cnt, cur_total, failed_cnt);
+                    bg_set_error_locked(0, native_err, emsg);
+                } else {
+                    g_job.state = PSMTP_DAEMON_STATE_ERROR;
+                    bg_set_error_locked(rc, native_err, emsg);
+                }
+            }
+            psmtp_sync_unlock(&g_job.lock);
+        }
+        if (has_next) {
+            if (!install_complete) {
+                char nmsg[192];
+                snprintf(nmsg, sizeof(nmsg), "USB BG %u/%u failed (%s %d). Continuing...", cur_pos, cur_total, last_step, rc);
+                (void)psmtp_notify(nmsg, out);
+            }
+            if (client->poisoned) {
+                __atomic_store_n(&g_job.need_reconnect, 1, __ATOMIC_RELEASE);
+                return MTP_DISCONNECTED;
+            }
+            continue;
+        }
+        if (cur_total > 1u) {
+            char fmsg[192];
+            if (failed_cnt == 0)
+                snprintf(fmsg, sizeof(fmsg), "USB BG queue complete (%u/%u installed).", cur_total, cur_total);
+            else if (failed_cnt < cur_total)
+                snprintf(fmsg, sizeof(fmsg), "USB BG queue finished (%u/%u ok, %u failed).", cur_total - failed_cnt, cur_total, failed_cnt);
+            else
+                snprintf(fmsg, sizeof(fmsg), "USB BG queue failed (%u/%u failed).", failed_cnt, cur_total);
+            (void)psmtp_notify(fmsg, out);
+        } else if (install_complete) {
+            (void)psmtp_notify("USB background install complete.", out);
+        } else {
+            char nmsg[192];
+            snprintf(nmsg, sizeof(nmsg), "USB background install failed (%s %d 0x%08x %d%%).",
+                     last_step, rc, native_err, last_percent);
+            (void)psmtp_notify(nmsg, out);
+        }
+        return install_complete ? 0 : rc;
     }
-    if (install_complete) (void)psmtp_notify("USB background install complete.", out);
-    else if (rc == MTP_CANCELLED) (void)psmtp_notify("USB background install stopped.", out);
-    else {
-        char nmsg[192];
-        snprintf(nmsg, sizeof(nmsg), "USB background install failed (%s %d 0x%08x %d%%).",
-                 last_step, rc, native_err, last_percent);
-        (void)psmtp_notify(nmsg, out);
-    }
-    return rc;
 }
 
 static void *install_worker(void *unused) {
     FILE *log = stdout;
-    int attempt, rc = MTP_DISCONNECTED;
+    int attempt, rc = MTP_DISCONNECTED, reconnects = 0;
     (void)unused;
     for (attempt = 0; attempt < 4; ++attempt) {
         psmtp_ps4_options opts;
@@ -412,15 +573,38 @@ static void *install_worker(void *unused) {
         opts.choose_device = bg_choose_device;
         opts.browse = bg_browse;
         __atomic_store_n(&g_job.browse_entered, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_job.need_reconnect, 0, __ATOMIC_RELEASE);
         rc = psmtp_ps4_diagnose(&opts, log);
-        if (__atomic_load_n(&g_job.browse_entered, __ATOMIC_ACQUIRE) || psmtp_daemon_stopping()) break;
+        if (psmtp_daemon_stopping()) break;
+        if (__atomic_load_n(&g_job.need_reconnect, __ATOMIC_ACQUIRE) && reconnects < 2) {
+            ++reconnects;
+            attempt = -1;
+            sceKernelUsleep(750000u);
+            continue;
+        }
+        if (__atomic_load_n(&g_job.browse_entered, __ATOMIC_ACQUIRE)) break;
         sceKernelUsleep(500000u);
     }
     (void)psmtp_install_shutdown(log);
     (void)psmtp_ps4_usb_suspend(log);
     if (!__atomic_load_n(&g_job.browse_entered, __ATOMIC_ACQUIRE)) {
-        bg_signal_start(0, -1, psmtp_daemon_stopping() ? MTP_CANCELLED : (rc ? MTP_DISCONNECTED : MTP_IO),
-                        0, "Could not open phone over USB");
+        int was_started = 0;
+        if (!psmtp_sync_lock(&g_job.lock)) {
+            was_started = g_job.start_done;
+            g_job.q_count = 0;
+            if (was_started) {
+                g_job.state = psmtp_daemon_stopping() ? PSMTP_DAEMON_STATE_CANCELLED : PSMTP_DAEMON_STATE_ERROR;
+                bg_set_error_locked(psmtp_daemon_stopping() ? MTP_CANCELLED : MTP_DISCONNECTED, 0,
+                                    "Could not reopen phone over USB");
+            }
+            psmtp_sync_unlock(&g_job.lock);
+        }
+        if (!was_started) {
+            bg_signal_start(0, -1, psmtp_daemon_stopping() ? MTP_CANCELLED : (rc ? MTP_DISCONNECTED : MTP_IO),
+                            0, "Could not open phone over USB");
+        } else if (!psmtp_daemon_stopping()) {
+            (void)psmtp_notify("USB background queue stopped (USB reconnect failed).", log);
+        }
     }
     return NULL;
 }
@@ -552,6 +736,7 @@ static int parse_install_req(const char *body, psmtp_daemon_install_req *req) {
 static void handle_status(bg_net_api *net, int fd) {
     char body[1280], name_hex[PSMTP_DAEMON_NAME_MAX * 2u + 2u], err_hex[PSMTP_DAEMON_ERR_MAX * 2u + 2u];
     int state = 0, task = -1, percent = 0, known = 0, preparing = 0, app_err = 0;
+    unsigned q_pos = 0, q_total = 0, q_failed = 0;
     uint32_t native_err = 0;
     uint64_t done = 0, total = 0;
     name_hex[0] = 0;
@@ -566,6 +751,9 @@ static void handle_status(bg_net_api *net, int fd) {
         native_err = g_job.native_error;
         done = g_job.done;
         total = g_job.total;
+        q_pos = g_job.q_pos;
+        q_total = g_job.q_total;
+        q_failed = g_job.q_failed;
         (void)psmtp_daemon_hex_encode(g_job.name, name_hex, sizeof(name_hex));
         (void)psmtp_daemon_hex_encode(g_job.error, err_hex, sizeof(err_hex));
         psmtp_sync_unlock(&g_job.lock);
@@ -582,9 +770,13 @@ static void handle_status(bg_net_api *net, int fd) {
              "total=%" PRIu64 "\n"
              "app_error=%d\n"
              "native_error=%08" PRIx32 "\n"
+             "queue_pos=%u\n"
+             "queue_total=%u\n"
+             "queue_failed=%u\n"
              "name=%s\n"
              "error=%s\n",
-             state, task, percent, known, preparing, done, total, app_err, native_err, name_hex, err_hex);
+             state, task, percent, known, preparing, done, total, app_err, native_err,
+             q_pos, q_total, q_failed, name_hex, err_hex);
     send_http(net, fd, 200, "OK", body);
 }
 
@@ -601,8 +793,26 @@ static void handle_install(bg_net_api *net, int fd, const char *body) {
         return;
     }
     if (g_job.state == PSMTP_DAEMON_STATE_STARTING || g_job.state == PSMTP_DAEMON_STATE_INSTALLING) {
+        if (g_job.q_count >= PSMTP_DAEMON_QUEUE_MAX) {
+            psmtp_sync_unlock(&g_job.lock);
+            send_http(net, fd, 409, "Conflict", "ok=0\nbusy=1\napp_error=-5\nnative_error=00000000\n");
+            return;
+        }
+        if (req.vendor_id && g_job.req.vendor_id &&
+            (req.vendor_id != g_job.req.vendor_id || req.product_id != g_job.req.product_id)) {
+            psmtp_sync_unlock(&g_job.lock);
+            send_http(net, fd, 409, "Conflict", "ok=0\nbusy=1\napp_error=-8\nnative_error=00000000\n");
+            return;
+        }
+        unsigned slot = (g_job.q_head + g_job.q_count) % PSMTP_DAEMON_QUEUE_MAX;
+        g_job.queue[slot] = req;
+        ++g_job.q_count;
+        ++g_job.q_total;
+        unsigned q_total = g_job.q_total;
         psmtp_sync_unlock(&g_job.lock);
-        send_http(net, fd, 409, "Conflict", "ok=0\nbusy=1\napp_error=-8\nnative_error=00000000\n");
+        char resp[160];
+        snprintf(resp, sizeof(resp), "ok=1\ntask=-1\nqueued=1\nqueue_pos=%u\nqueue_total=%u\n", q_total, q_total);
+        send_http(net, fd, 200, "OK", resp);
         return;
     }
     prev = g_job.worker;
@@ -619,6 +829,12 @@ static void handle_install(bg_net_api *net, int fd, const char *body) {
     g_job.native_error = 0;
     g_job.start_done = 0;
     g_job.start_ok = 0;
+    g_job.fatal_stop = 0;
+    g_job.q_head = 0;
+    g_job.q_count = 0;
+    g_job.q_pos = 1;
+    g_job.q_total = 1;
+    g_job.q_failed = 0;
     g_job.error[0] = 0;
     g_job.req = req;
     snprintf(g_job.name, sizeof(g_job.name), "%s", req.name);
@@ -656,8 +872,8 @@ static void handle_install(bg_net_api *net, int fd, const char *body) {
         psmtp_sync_unlock(&g_job.lock);
     }
     if (started && ok) {
-        char resp[128];
-        snprintf(resp, sizeof(resp), "ok=1\ntask=%d\n", task);
+        char resp[160];
+        snprintf(resp, sizeof(resp), "ok=1\ntask=%d\nqueued=0\nqueue_pos=1\nqueue_total=1\n", task);
         send_http(net, fd, 200, "OK", resp);
     } else {
         char err_hex[PSMTP_DAEMON_ERR_MAX * 2u + 2u], resp[640];
@@ -718,7 +934,8 @@ int main(void) {
                 int busy = 0;
                 if (!psmtp_sync_lock(&g_job.lock)) {
                     busy = (g_job.state == PSMTP_DAEMON_STATE_STARTING ||
-                            g_job.state == PSMTP_DAEMON_STATE_INSTALLING);
+                            g_job.state == PSMTP_DAEMON_STATE_INSTALLING ||
+                            g_job.q_count > 0);
                     psmtp_sync_unlock(&g_job.lock);
                 }
                 if (busy) {

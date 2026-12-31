@@ -75,7 +75,8 @@ static struct {
     psmtp_work *work;int install_collecting;psmtp_update_job *update_job;
 #ifndef PSMTP_TEST_EXPLORER
     int daemon_handoff_pending,daemon_active,daemon_unavailable;
-    psmtp_daemon_install_req daemon_req;
+    psmtp_daemon_install_req daemon_queue[PSMTP_DAEMON_QUEUE_MAX];
+    size_t daemon_queue_count;
     psmtp_location daemon_return_loc;
     uint64_t daemon_poll;
     psmtp_media_player *media_player;
@@ -1012,8 +1013,15 @@ static void daemon_poll_status(uint64_t now){
     }
     if(st.state==PSMTP_DAEMON_STATE_COMPLETE){
         app.daemon_active=0;
-        strcpy(app.status,app.media_return.pending?"USB background install complete. Open phone to resume folder.":"USB background install complete.");
-        (void)psmtp_notify("USB background install complete.",app.stream);
+        if(st.queue_total>1){
+            if(st.queue_failed)
+                snprintf(app.status,sizeof(app.status),"USB BG queue finished (%d/%d ok, %d failed).",st.queue_total-st.queue_failed,st.queue_total,st.queue_failed);
+            else
+                snprintf(app.status,sizeof(app.status),"USB BG queue complete (%d/%d installed).",st.queue_total,st.queue_total);
+        }else{
+            strcpy(app.status,app.media_return.pending?"USB background install complete. Open phone to resume folder.":"USB background install complete.");
+        }
+        (void)psmtp_notify(st.queue_total>1?app.status:"USB background install complete.",app.stream);
         return;
     }
     if(st.state==PSMTP_DAEMON_STATE_CANCELLED){
@@ -1037,9 +1045,15 @@ static void daemon_poll_status(uint64_t now){
         char done_txt[32],total_txt[32];
         psmtp_ui_size(done_txt,sizeof(done_txt),st.done);
         psmtp_ui_size(total_txt,sizeof(total_txt),st.total);
-        snprintf(app.status,sizeof(app.status),"USB BG: %d%% (%s / %s) - %.48s",st.percent,done_txt,total_txt,st.name);
+        if(st.queue_total>1)
+            snprintf(app.status,sizeof(app.status),"USB BG [%d/%d]: %d%% (%s / %s) - %.36s",st.queue_pos,st.queue_total,st.percent,done_txt,total_txt,st.name);
+        else
+            snprintf(app.status,sizeof(app.status),"USB BG: %d%% (%s / %s) - %.48s",st.percent,done_txt,total_txt,st.name);
     }else if(st.name[0]){
-        snprintf(app.status,sizeof(app.status),"USB BG: %s - %.64s",st.state==PSMTP_DAEMON_STATE_STARTING?"Starting":"Installing",st.name);
+        if(st.queue_total>1)
+            snprintf(app.status,sizeof(app.status),"USB BG [%d/%d]: %s - %.48s",st.queue_pos,st.queue_total,st.state==PSMTP_DAEMON_STATE_STARTING?"Starting":"Installing",st.name);
+        else
+            snprintf(app.status,sizeof(app.status),"USB BG: %s - %.64s",st.state==PSMTP_DAEMON_STATE_STARTING?"Starting":"Installing",st.name);
     }
 }
 static void save_media_return(const mtp_navigator *nav,const char *name){
@@ -1052,7 +1066,7 @@ static void save_media_return(const mtp_navigator *nav,const char *name){
         snprintf(app.media_return.names[i],sizeof(app.media_return.names[i]),"%s",i+1<nav->depth?nav->history[i+1].folder:nav->folder_name);
     snprintf(app.media_return.names[nav->depth],sizeof(app.media_return.names[nav->depth]),"%s",name?name:"");
 }
-static void capture_daemon_req(psmtp_daemon_install_req *req,const psmtp_op_ref *source,const psmtp_pkg_info *info,int extended){
+static void capture_daemon_req_raw(psmtp_daemon_install_req *req,const psmtp_op_ref *source,uint64_t exact_size,int extended){
     size_t i,used=0;
     memset(req,0,sizeof(*req));
     req->vendor_id=source->location.vendor_id;
@@ -1061,7 +1075,7 @@ static void capture_daemon_req(psmtp_daemon_install_req *req,const psmtp_op_ref 
     req->parent=source->info.parent;
     req->handle=source->handle;
     req->size32=source->info.size32;
-    req->exact_size=info->size;
+    req->exact_size=exact_size;
     req->extended=extended;
     req->boost=psmtp_stream_boost_get();
     snprintf(req->name,sizeof(req->name),"%s",source->name);
@@ -1081,6 +1095,9 @@ static void capture_daemon_req(psmtp_daemon_install_req *req,const psmtp_op_ref 
             (void)snprintf(req->path+used,sizeof(req->path)-used,"%s%s",used?"/":"",source->name);
         }
     }
+}
+static void capture_daemon_req(psmtp_daemon_install_req *req,const psmtp_op_ref *source,const psmtp_pkg_info *info,int extended){
+    capture_daemon_req_raw(req,source,info->size,extended);
 }
 #endif
 static int poll_devices(int force) {
@@ -1324,7 +1341,8 @@ static int install_selection(void){
             (void)background_call(&ui,install_background,&task,NULL,copy_progress,0);
             if(!session){
                 save_media_return(app.phone_current,source.name);
-                app.daemon_req=dreq;
+                app.daemon_queue[0]=dreq;
+                app.daemon_queue_count=1;
                 app.daemon_return_loc=app.target;
                 app.daemon_handoff_pending=1;
                 app.copying=0;copy_checkpoint();(void)psmtp_screen_buttons();
@@ -2334,6 +2352,76 @@ static void batch_action(size_t action){
         if(app.phone_current && !app.phone_current->client->poisoned){app.phone_dirty=0;(void)mtp_nav_refresh(app.phone_current);}
         else reload_local();
     }else if(action==PSMTP_BATCH_COMPRESS)archive_sources(app.marked,app.marked_count,0);
+    else if(action==PSMTP_BATCH_INSTALL){
+#ifndef PSMTP_TEST_EXPLORER
+        size_t pkg_idx[PSMTP_DAEMON_QUEUE_MAX],pkg_count=0,skipped=0;
+        char summary[512],derr[256]="";
+        size_t used=0;
+        if(!app.phone_current || app.multi_location.kind!=PSMTP_LOCATION_PHONE){
+            notice_dialog("USB queue unavailable","Select .pkg files on your USB phone to queue background installs.");
+            return;
+        }
+        for(size_t i=0;i<app.marked_count;++i){
+            const psmtp_op_ref *ref=&app.marked[i];
+            if(ref->folder || !psmtp_pkg_name(ref->name)){++skipped;continue;}
+            if(pkg_count>=PSMTP_DAEMON_QUEUE_MAX){
+                notice_dialog("Queue limit reached","Select up to 32 .pkg files per background queue.");
+                return;
+            }
+            pkg_idx[pkg_count++]=i;
+        }
+        if(!pkg_count){
+            notice_dialog("No packages selected","Select one or more .pkg files with Square first.");
+            return;
+        }
+        used=(size_t)snprintf(summary,sizeof(summary),"Install %zu PKG%s in selected order (FIFO):\n",pkg_count,pkg_count==1?"":"s");
+        for(size_t i=0;i<pkg_count && i<6 && used+4<sizeof(summary);++i){
+            int w=snprintf(summary+used,sizeof(summary)-used,"%zu. %.48s\n",i+1,app.marked[pkg_idx[i]].name);
+            if(w>0 && (size_t)w<sizeof(summary)-used)used+=(size_t)w;
+        }
+        if(pkg_count>6 && used+4<sizeof(summary)){
+            int w=snprintf(summary+used,sizeof(summary)-used,"...and %zu more\n",pkg_count-6);
+            if(w>0 && (size_t)w<sizeof(summary)-used)used+=(size_t)w;
+        }
+        if(skipped && used+4<sizeof(summary)){
+            int w=snprintf(summary+used,sizeof(summary)-used,"(%zu non-PKG item%s skipped)\n",skipped,skipped==1?"":"s");
+            if(w>0 && (size_t)w<sizeof(summary)-used)used+=(size_t)w;
+        }
+        if(!confirm_action("Queue PKG install?",summary))return;
+        for(size_t i=0;i<pkg_count;++i){
+            const psmtp_op_ref *ref=&app.marked[pkg_idx[i]];
+            mtp_copy_source probe;
+            memset(&probe,0,sizeof(probe));
+            int prc=mtp_copy_probe(app.phone_current->client,ref->handle,&ref->info,&probe,app.stream);
+            if(prc || !probe.partial_supported || (probe.size>=UINT32_MAX && !probe.extended)){
+                char emsg[256];
+                snprintf(emsg,sizeof(emsg),"Cannot queue %.64s\n(error %d; check phone MTP support).",ref->name,prc?prc:MTP_UNSUPPORTED);
+                notice_dialog("Queue unavailable",emsg);
+                return;
+            }
+            capture_daemon_req_raw(&app.daemon_queue[i],ref,probe.size,probe.extended);
+        }
+        int ensured=psmtp_daemon_ensure(app.stream,derr,sizeof(derr));
+        if(ensured==0){
+            char emsg[320];
+            app.daemon_unavailable=1;
+            snprintf(emsg,sizeof(emsg),"%s\n\nBackground USB daemon is unavailable.",derr[0]?derr:"Daemon setup failed.");
+            daemon_notice_wait("Background USB unavailable",emsg);
+            return;
+        }
+        if(ensured==2){
+            notice_dialog("USB background busy","A USB background queue is already running.\nCheck PS4 Notifications -> Downloads.");
+            return;
+        }
+        save_media_return(app.phone_current,app.marked[pkg_idx[0]].name);
+        app.daemon_queue_count=pkg_count;
+        app.daemon_return_loc=app.target;
+        app.daemon_handoff_pending=1;
+        multi_end();
+#else
+        notice_dialog("USB queue unavailable","Background USB queue is only available on PS4.");
+#endif
+    }
 }
 
 static void paste_clipboard(mtp_client *client,const psmtp_location *destination,const char *path){
@@ -2446,6 +2534,9 @@ static int browse(void *unused,mtp_client *client,FILE *out) {
         if(psmtp_screen_error() || !psmtp_screen_pad_ready()) {rc=MTP_IO;break;}
         buttons=file_buttons();handled=shared_controls(buttons);
         if(app.exit_requested || accessory_owns_usb()) break;
+#ifndef PSMTP_TEST_EXPLORER
+        if(app.daemon_handoff_pending) break;
+#endif
         if(app.refresh_requested || app.switch_requested) continue;
         if(handled) {sceKernelUsleep(1000);continue;}
         if(!psmtp_preview_phone_busy() && client->poisoned) {rc=MTP_IO;break;}
@@ -2716,15 +2807,32 @@ int main(void) {
             if(app.daemon_handoff_pending){
                 psmtp_daemon_reply dreply;
                 psmtp_console_selection dp={0};
+                size_t total=app.daemon_queue_count,queued_ok=0;
                 app.daemon_handoff_pending=0;
+                app.daemon_queue_count=0;
                 (void)psmtp_ps4_usb_suspend(app.stream);
                 dp.view=PSMTP_VIEW_HOME;
-                draw_ui(&app.ring,0,"Starting USB background install...",1,app.scan_status,&dp,NULL);
-                if(!psmtp_daemon_start_install(&app.daemon_req,&dreply,app.stream)){
+                draw_ui(&app.ring,0,total>1?"Starting USB background queue...":"Starting USB background install...",1,app.scan_status,&dp,NULL);
+                if(total && !psmtp_daemon_start_install(&app.daemon_queue[0],&dreply,app.stream)){
+                    queued_ok=1;
+                    for(size_t i=1;i<total;++i){
+                        psmtp_daemon_reply qreply;
+                        if(!psmtp_daemon_start_install(&app.daemon_queue[i],&qreply,app.stream) && qreply.ok)++queued_ok;
+                        else break;
+                    }
                     app.daemon_active=1;app.daemon_poll=ui_now();
-                    (void)psmtp_notify("USB background install started. Close PSMTP to play.",app.stream);
-                    daemon_notice_wait("Sent to PS4 Downloads","Direct USB background install started.\nYou can close PS MTP Explorer Next and play a game.\nKeep the USB cable connected until complete.\nCheck PS4 Notifications -> Downloads for progress.");
-                    internal_fallback(local,"USB background install running. Keep cable connected.");
+                    if(total>1){
+                        char nmsg[160],dmsg[320];
+                        snprintf(nmsg,sizeof(nmsg),"USB BG queue started (%zu/%zu PKGs). Close PSMTP to play.",queued_ok,total);
+                        snprintf(dmsg,sizeof(dmsg),"%zu of %zu PKGs queued in selected order.\nYou can close PS MTP Explorer Next and play a game.\nKeep the USB cable connected until complete.\nCheck PS4 Notifications -> Downloads for progress.",queued_ok,total);
+                        (void)psmtp_notify(nmsg,app.stream);
+                        daemon_notice_wait("Sent to PS4 Downloads",dmsg);
+                        internal_fallback(local,"USB background queue running. Keep cable connected.");
+                    }else{
+                        (void)psmtp_notify("USB background install started. Close PSMTP to play.",app.stream);
+                        daemon_notice_wait("Sent to PS4 Downloads","Direct USB background install started.\nYou can close PS MTP Explorer Next and play a game.\nKeep the USB cable connected until complete.\nCheck PS4 Notifications -> Downloads for progress.");
+                        internal_fallback(local,"USB background install running. Keep cable connected.");
+                    }
                 }else {
                     char dmsg[256];
                     app.daemon_unavailable=1;

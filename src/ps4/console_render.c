@@ -284,8 +284,8 @@ static void explorer(const char *status) {
 }
 static void menu_overlay(void) {
     static const char *const context[]={"Open","New Folder","Copy","Move","Paste","Rename","Delete","Properties","Extract","Compress","Install from URL","Exit PSMTP"};static const int icons[]={UI_FOLDER,UI_FOLDER,UI_COPY,UI_MOVE,UI_COPY,UI_RENAME,UI_DELETE,UI_INFO,UI_FOLDER,UI_DOCUMENT,UI_PHONE,UI_SETTINGS};
-    static const char *const batch[]={"Copy selected","Move selected","Delete selected","Compress"};
-    static const int batch_icons[]={UI_COPY,UI_MOVE,UI_DELETE,UI_DOCUMENT};
+    static const char *const batch[]={"Copy selected","Move selected","Delete selected","Compress","Install PKGs"};
+    static const int batch_icons[]={UI_COPY,UI_MOVE,UI_DELETE,UI_DOCUMENT,UI_PHONE};
     int multi=panel && panel->multi_mode;
     size_t i,count=multi?PSMTP_BATCH_COUNT:PSMTP_MENU_COUNT;int x=620,y=142,w=410,step=58,h=83+(int)count*step;
     ui_shadow(x,y,w,h,10);ui_box(x,y,w,h,10,0xe1100f12u,RGB(60,56,62),2);ui_text(x+34,y+22,28,w-68,multi?"Selected items":"Options",WHITE);ui_rect(x+26,y+70,w-54,1,LINE);
