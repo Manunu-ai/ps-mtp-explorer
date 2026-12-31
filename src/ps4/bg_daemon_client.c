@@ -380,44 +380,93 @@ static int wait_daemon(int want_up, unsigned ms) {
     return 0;
 }
 
+static void write_daemon_check(const char *text) {
+    int fd;
+    size_t len, off = 0;
+    if (!text) return;
+    (void)mkdir("/data/psmtp-next", 0755);
+    fd = open("/data/psmtp-next/daemon-check.txt", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0) return;
+    len = strlen(text);
+    while (off < len) {
+        ssize_t w = write(fd, text + off, len - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    (void)fsync(fd);
+    (void)close(fd);
+}
+
 int psmtp_daemon_ensure(FILE *log, char *err_out, size_t err_cap) {
     psmtp_daemon_status_info st;
-    int attempt, last_launch = 0;
+    int attempt, last_launch = 0, launch0 = -1, launch1 = -1;
+    int pre_running = 0, pre_match = 0, pre_state = -1;
+    int eq_bin = 0, sfo_sz = -1;
+    int jbc_get_rc = -999, jbc_set_rc = -999, jbc_restore_rc = -999;
+    int mnt_rw_rc = -999, mnt_ro_rc = -999;
+    int mkdir1_rc = -999, mkdir2_rc = -999;
+    int eboot_ok = -1, copy_err = 0, sfo_err = 0;
+    unsigned uid_before = (unsigned)getuid();
+    char report[512];
     (void)log;
     if (err_out && err_cap) err_out[0] = 0;
     (void)psmtp_daemon_status(&st, log);
+    pre_running = st.running;
+    pre_match = st.build_match;
+    pre_state = st.state;
     if (st.running && st.build_match) {
-        return (st.state == PSMTP_DAEMON_STATE_STARTING || st.state == PSMTP_DAEMON_STATE_INSTALLING) ? 2 : 1;
+        int ret = (st.state == PSMTP_DAEMON_STATE_STARTING || st.state == PSMTP_DAEMON_STATE_INSTALLING) ? 2 : 1;
+        snprintf(report, sizeof(report), "build=%s pre=up match=1 state=%d ret=%d\n", PSMTP_DAEMON_BUILD_ID, st.state, ret);
+        write_daemon_check(report);
+        return ret;
     }
     if (st.running && !st.build_match) {
-        if (st.state == PSMTP_DAEMON_STATE_STARTING || st.state == PSMTP_DAEMON_STATE_INSTALLING) return 2;
+        if (st.state == PSMTP_DAEMON_STATE_STARTING || st.state == PSMTP_DAEMON_STATE_INSTALLING) {
+            write_daemon_check("pre=up match=0 busy=1 ret=2\n");
+            return 2;
+        }
         (void)cli_http("POST", "/quit", "", NULL, 0, NULL, 500u, 1000u);
         (void)wait_daemon(0, 8000u);
     }
-    if (!file_equals_buf(PSMTP_DAEMON_DIR "/eboot.bin", psmtp_embedded_daemon, psmtp_embedded_daemon_len) ||
-        file_size_of(PSMTP_DAEMON_DIR "/sce_sys/param.sfo") <= 0) {
+    eq_bin = file_equals_buf(PSMTP_DAEMON_DIR "/eboot.bin", psmtp_embedded_daemon, psmtp_embedded_daemon_len);
+    sfo_sz = (int)file_size_of(PSMTP_DAEMON_DIR "/sce_sys/param.sfo");
+    if (!eq_bin || sfo_sz <= 0) {
         jbc_cred saved, root;
-        int elevated = 0, mnt_rc = 0, ok = 0, copy_err = 0, sfo_err = 0;
+        int elevated = 0, ok = 0;
         memset(&saved, 0, sizeof(saved));
-        if (jbc_get_cred(&saved)) {
-            if (err_out && err_cap) snprintf(err_out, err_cap, "jbc_get_cred failed (uid=%u)", (unsigned)getuid());
+        jbc_get_rc = jbc_get_cred(&saved);
+        if (jbc_get_rc) {
+            if (err_out && err_cap) snprintf(err_out, err_cap, "jbc_get_cred=%d uid=%u eq=%d sfo=%d", jbc_get_rc, uid_before, eq_bin, sfo_sz);
+            snprintf(report, sizeof(report), "build=%s uid=%u pre=%d/%d/%d eq=%d sfo=%d jbc_get=%d\n",
+                     PSMTP_DAEMON_BUILD_ID, uid_before, pre_running, pre_match, pre_state, eq_bin, sfo_sz, jbc_get_rc);
+            write_daemon_check(report);
             return 0;
         }
+        uid_before = (unsigned)saved.uid;
         if (saved.uid != 0) {
             root = saved;
             root.uid = root.ruid = root.svuid = root.rgid = root.svgid = 0;
-            if (jbc_set_cred(&root)) {
-                if (err_out && err_cap) snprintf(err_out, err_cap, "jbc_set_cred(root) failed (uid=%u)", (unsigned)saved.uid);
+            jbc_set_rc = jbc_set_cred(&root);
+            if (jbc_set_rc) {
+                if (err_out && err_cap) snprintf(err_out, err_cap, "jbc_set_cred(0)=%d uid=%u", jbc_set_rc, uid_before);
+                snprintf(report, sizeof(report), "build=%s uid=%u pre=%d/%d/%d eq=%d sfo=%d jbc_set=%d\n",
+                         PSMTP_DAEMON_BUILD_ID, uid_before, pre_running, pre_match, pre_state, eq_bin, sfo_sz, jbc_set_rc);
+                write_daemon_check(report);
                 return 0;
             }
             elevated = 1;
+        } else {
+            jbc_set_rc = 0;
         }
-        mnt_rc = remount_system(1);
-        if (!mnt_rc) {
-            (void)mkdir(PSMTP_DAEMON_DIR, 0777);
-            (void)mkdir(PSMTP_DAEMON_DIR "/sce_sys", 0777);
+        mnt_rw_rc = remount_system(1);
+        if (!mnt_rw_rc) {
+            errno = 0;
+            mkdir1_rc = mkdir(PSMTP_DAEMON_DIR, 0777) ? errno : 0;
+            errno = 0;
+            mkdir2_rc = mkdir(PSMTP_DAEMON_DIR "/sce_sys", 0777) ? errno : 0;
             errno = 0;
             ok = !put_buf_atomic(psmtp_embedded_daemon, psmtp_embedded_daemon_len, PSMTP_DAEMON_DIR "/eboot.bin");
+            eboot_ok = ok;
             if (!ok) copy_err = errno;
             if (file_size_of(PSMTP_DAEMON_DIR "/sce_sys/param.sfo") <= 0) {
                 errno = 0;
@@ -427,23 +476,39 @@ int psmtp_daemon_ensure(FILE *log, char *err_out, size_t err_cap) {
                     ok = 0;
                 }
             }
-            (void)remount_system(0);
+            mnt_ro_rc = remount_system(0);
         }
-        if (elevated) (void)jbc_set_cred(&saved);
-        if (mnt_rc) {
-            if (err_out && err_cap) snprintf(err_out, err_cap, "remount /system rw failed (rc=%d, uid=%u)", mnt_rc, (unsigned)saved.uid);
+        if (elevated) jbc_restore_rc = jbc_set_cred(&saved);
+        if (mnt_rw_rc) {
+            if (err_out && err_cap) snprintf(err_out, err_cap, "remount_rw=%d uid=%u jbc=%d/%d rest=%d", mnt_rw_rc, uid_before, jbc_get_rc, jbc_set_rc, jbc_restore_rc);
+            snprintf(report, sizeof(report), "build=%s uid=%u eq=%d sfo=%d jbc=%d/%d/%d rw=%d\n",
+                     PSMTP_DAEMON_BUILD_ID, uid_before, eq_bin, sfo_sz, jbc_get_rc, jbc_set_rc, jbc_restore_rc, mnt_rw_rc);
+            write_daemon_check(report);
             return 0;
         }
         if (!ok) {
-            if (err_out && err_cap) snprintf(err_out, err_cap, "copy daemon failed (eboot_errno=%d sfo_errno=%d)", copy_err, sfo_err);
+            if (err_out && err_cap) snprintf(err_out, err_cap, "copy fail eb=%d(e=%d) sfo_e=%d mk=%d/%d ro=%d", eboot_ok, copy_err, sfo_err, mkdir1_rc, mkdir2_rc, mnt_ro_rc);
+            snprintf(report, sizeof(report), "build=%s uid=%u rw=0 mk=%d/%d eb=%d(%d) sfo_e=%d ro=%d rest=%d\n",
+                     PSMTP_DAEMON_BUILD_ID, uid_before, mkdir1_rc, mkdir2_rc, eboot_ok, copy_err, sfo_err, mnt_ro_rc, jbc_restore_rc);
+            write_daemon_check(report);
             return 0;
         }
     }
     for (attempt = 0; attempt < 2; ++attempt) {
         last_launch = lnc_launch_daemon();
-        if (wait_daemon(1, 10000u)) return 1;
+        if (attempt == 0) launch0 = last_launch;
+        else launch1 = last_launch;
+        if (wait_daemon(1, 10000u)) {
+            snprintf(report, sizeof(report), "build=%s OK eq=%d sfo=%d rw=%d ro=%d l0=0x%08x l1=0x%08x\n",
+                     PSMTP_DAEMON_BUILD_ID, eq_bin, sfo_sz, mnt_rw_rc, mnt_ro_rc, (unsigned)launch0, (unsigned)launch1);
+            write_daemon_check(report);
+            return 1;
+        }
     }
-    if (err_out && err_cap) snprintf(err_out, err_cap, "daemon launch timeout (lnc=0x%08x)", (unsigned)last_launch);
+    if (err_out && err_cap) snprintf(err_out, err_cap, "launch timeout l0=0x%08x l1=0x%08x eq=%d rw=%d", (unsigned)launch0, (unsigned)launch1, eq_bin, mnt_rw_rc);
+    snprintf(report, sizeof(report), "build=%s TIMEOUT uid=%u eq=%d sfo=%d rw=%d ro=%d l0=0x%08x l1=0x%08x\n",
+             PSMTP_DAEMON_BUILD_ID, uid_before, eq_bin, sfo_sz, mnt_rw_rc, mnt_ro_rc, (unsigned)launch0, (unsigned)launch1);
+    write_daemon_check(report);
     return 0;
 }
 

@@ -1246,6 +1246,22 @@ static int install_background(void *v,psmtp_work *w){
     return psmtp_install_close_session(t->session,t->cancel || t->previous_rc!=0,&t->report->native_error);
 }
 static int confirm_action(const char *title,const char *message);
+#ifndef PSMTP_TEST_EXPLORER
+static void daemon_notice_wait(const char *title,const char *text){
+    psmtp_console_selection p={0};uint64_t start=ui_now();
+    p.view=PSMTP_VIEW_NOTICE;p.notice_title=title;p.notice_text=text;
+    (void)psmtp_screen_buttons();
+    for(;;){
+        draw_ui(&app.ring,0,title,1,app.scan_status,&p,NULL);
+        if(psmtp_screen_error() || !psmtp_screen_pad_ready())break;
+        uint32_t b=read_buttons();
+        uint64_t now=ui_now();
+        if(now>=start+2000u && (b&(ORBIS_PAD_BUTTON_CROSS|ORBIS_PAD_BUTTON_CIRCLE|ORBIS_PAD_BUTTON_OPTIONS)))break;
+        sceKernelUsleep(1000);
+    }
+    (void)psmtp_screen_buttons();
+}
+#endif
 static int install_selection(void){
     psmtp_op_ref source;psmtp_pkg_info info;psmtp_install_plan plan={0};psmtp_install_session *session=NULL;psmtp_install_report report={0};copy_ui ui={0};int rc,close_rc,cleanup_rc=0,fallback_used=0,pre_owned=0;char error[384];uint32_t buttons;
     install_work task={0};task.session=&session;task.source=&source;task.client=app.phone_current?app.phone_current->client:NULL;task.info=&info;task.report=&report;task.plan=&plan;
@@ -1284,7 +1300,7 @@ static int install_selection(void){
         if(ensured==2){
             task.step=3;task.cancel=0;task.previous_rc=0;
             (void)background_call(&ui,install_background,&task,NULL,copy_progress,0);
-            notice_dialog("USB background busy","Another USB background install is already running.\nCheck PS4 Notifications -> Downloads.");
+            daemon_notice_wait("USB background busy","Another USB background install is already running.\nCheck PS4 Notifications -> Downloads.");
             app.copying=0;copy_checkpoint();(void)psmtp_screen_buttons();
             return 0;
         }
@@ -1298,11 +1314,12 @@ static int install_selection(void){
                 app.copying=0;copy_checkpoint();(void)psmtp_screen_buttons();
                 return 0;
             }
+            daemon_notice_wait("Background USB unavailable","Session stayed open before handoff.\nFalling back to in-app Direct mode.");
         }else {
             char msg[320];
             app.daemon_unavailable=1;
             snprintf(msg,sizeof(msg),"%s\n\nFalling back to in-app Direct mode.\nKeep PS MTP Explorer Next open.",derr[0]?derr:"Daemon setup failed.");
-            notice_dialog("Background USB unavailable",msg);
+            daemon_notice_wait("Background USB unavailable",msg);
         }
     }
 #endif
@@ -2696,13 +2713,13 @@ int main(void) {
                 if(!psmtp_daemon_start_install(&app.daemon_req,&dreply,app.stream)){
                     app.daemon_active=1;app.daemon_poll=ui_now();
                     (void)psmtp_notify("USB background install started. Close PSMTP to play.",app.stream);
-                    notice_dialog("Sent to PS4 Downloads","Direct USB background install started.\nYou can close PS MTP Explorer Next and play a game.\nKeep the USB cable connected until complete.\nCheck PS4 Notifications -> Downloads for progress.");
+                    daemon_notice_wait("Sent to PS4 Downloads","Direct USB background install started.\nYou can close PS MTP Explorer Next and play a game.\nKeep the USB cable connected until complete.\nCheck PS4 Notifications -> Downloads for progress.");
                     internal_fallback(local,"USB background install running. Keep cable connected.");
                 }else {
                     char dmsg[256];
                     app.daemon_unavailable=1;
                     snprintf(dmsg,sizeof(dmsg),"Background service error (%d, 0x%08x).\n%s\n\nReopen the phone PKG to use in-app Direct mode.",dreply.app_error,dreply.native_error,dreply.error[0]?dreply.error:"USB handoff unavailable.");
-                    notice_dialog("Background USB unavailable",dmsg);
+                    daemon_notice_wait("Background USB unavailable",dmsg);
                     app.target=app.daemon_return_loc;app.switch_requested=1;
                 }
                 continue;
