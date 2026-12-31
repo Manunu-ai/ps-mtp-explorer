@@ -334,6 +334,8 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
             psmtp_sync_unlock(&g_job.lock);
         }
     }
+    int last_percent = 0, install_complete = 0;
+    const char *last_step = "progress";
     bg_signal_start(1, report.task, 0, 0, "");
     (void)psmtp_notify("USB background install started. Close PSMTP to play.", out);
     for (;;) {
@@ -341,8 +343,14 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
         rc = psmtp_install_poll(session, &report);
         if (rc) {
             native_err = report.native_error ? report.native_error : psmtp_install_native_error(session);
+            if (report.failure.step || report.failure.native_error || report.failure.app_error)
+                last_step = psmtp_install_step_name(report.failure.step);
+            else if (report.source_error)
+                last_step = "usb";
+            if (report.percent > last_percent) last_percent = report.percent;
             break;
         }
+        if (report.progress_known) last_percent = report.percent;
         if (!psmtp_sync_lock(&g_job.lock)) {
             g_job.done = report.done;
             g_job.total = report.total ? report.total : pkg_info.size;
@@ -352,13 +360,19 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
             g_job.task = report.task;
             psmtp_sync_unlock(&g_job.lock);
         }
-        if (report.complete) break;
-        sceKernelUsleep(1000000u);
+        if (report.complete) { install_complete = 1; break; }
+        sceKernelUsleep((report.percent >= 95 || (report.total && report.done >= report.total)) ? 250000u : 1000000u);
     }
-    close_rc = psmtp_install_close_session(&session, rc != 0, &native_err);
-    if (!rc && close_rc) rc = close_rc;
+    close_rc = psmtp_install_close_session(&session, !install_complete, &native_err);
+    /* A slow/timed-out HTTP bridge teardown after BGFT reported 100% complete
+     * must never turn a finished installation into a failure. */
+    if (!install_complete && !rc && close_rc) {
+        rc = close_rc;
+        last_step = "close";
+    }
     if (!psmtp_sync_lock(&g_job.lock)) {
-        if (!rc) {
+        if (install_complete) {
+            rc = 0;
             g_job.state = PSMTP_DAEMON_STATE_COMPLETE;
             g_job.percent = 100;
             g_job.progress_known = 1;
@@ -367,14 +381,21 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
             g_job.state = PSMTP_DAEMON_STATE_CANCELLED;
             bg_set_error_locked(rc, native_err, "Cancelled");
         } else {
+            char emsg[PSMTP_DAEMON_ERR_MAX];
+            snprintf(emsg, sizeof(emsg), "%s rc=%d nat=0x%08x %d%%", last_step, rc, native_err, last_percent);
             g_job.state = PSMTP_DAEMON_STATE_ERROR;
-            bg_set_error_locked(rc, native_err, "USB background install stopped");
+            bg_set_error_locked(rc, native_err, emsg);
         }
         psmtp_sync_unlock(&g_job.lock);
     }
-    if (!rc) (void)psmtp_notify("USB background install complete.", out);
+    if (install_complete) (void)psmtp_notify("USB background install complete.", out);
     else if (rc == MTP_CANCELLED) (void)psmtp_notify("USB background install stopped.", out);
-    else (void)psmtp_notify("USB background install failed. Check cable and Notifications.", out);
+    else {
+        char nmsg[192];
+        snprintf(nmsg, sizeof(nmsg), "USB background install failed (%s %d 0x%08x %d%%).",
+                 last_step, rc, native_err, last_percent);
+        (void)psmtp_notify(nmsg, out);
+    }
     return rc;
 }
 

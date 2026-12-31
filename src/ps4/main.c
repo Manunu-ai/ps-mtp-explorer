@@ -1024,7 +1024,12 @@ static void daemon_poll_status(uint64_t now){
     }
     if(st.state==PSMTP_DAEMON_STATE_ERROR){
         app.daemon_active=0;
-        snprintf(app.status,sizeof(app.status),"USB background install failed (%d).",st.app_error);
+        if(st.error[0])
+            snprintf(app.status,sizeof(app.status),"USB BG failed (%s).",st.error);
+        else if(st.native_error)
+            snprintf(app.status,sizeof(app.status),"USB BG failed (%d, 0x%08x).",st.app_error,st.native_error);
+        else
+            snprintf(app.status,sizeof(app.status),"USB background install failed (%d).",st.app_error);
         (void)psmtp_notify(app.status,app.stream);
         return;
     }

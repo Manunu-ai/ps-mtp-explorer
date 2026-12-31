@@ -64,7 +64,7 @@ typedef struct {
 typedef struct {unsigned serial,worker;int phase,status,rc,head,health,wire_error;uint64_t offset,length;char line[192];} phone_trace;
 struct psmtp_phone_server {
     phone_net net;psmtp_phone_source source;phone_slot slots[PHONE_CLIENTS];psmtp_sync io,state;
-    int listener,probe,pool,module_loaded,net_owned,stop,hard_cancel,error,hooks,close_failed;unsigned requests,epoch;
+    int listener,probe,pool,module_loaded,net_owned,stop,hard_cancel,transfer_done,error,hooks,close_failed;unsigned requests,epoch;
     uint64_t pause_total;char path[96];
     phone_trace traces[PHONE_TRACE_QUEUE];unsigned trace_head,trace_count,trace_serial,trace_dropped,connections;uint64_t sent_bytes;
     size_t chunk_bytes;uint64_t read_calls,read_bytes,read_ms,io_wait_ms,send_ms;
@@ -86,6 +86,7 @@ static uint64_t phone_now(void){
 static void phone_error(psmtp_phone_server *s,int rc){int expected=0;if(rc)(void)__atomic_compare_exchange_n(&s->error,&expected,rc,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);}
 int psmtp_phone_server_error(psmtp_phone_server *s){return s?__atomic_load_n(&s->error,__ATOMIC_ACQUIRE):0;}
 unsigned psmtp_phone_server_requests(psmtp_phone_server *s){return s?__atomic_load_n(&s->requests,__ATOMIC_ACQUIRE):0;}
+void psmtp_phone_server_mark_transfer_done(psmtp_phone_server *s){if(s)__atomic_store_n(&s->transfer_done,1,__ATOMIC_RELEASE);}
 static void trace_request(phone_slot *slot,const psmtp_http_request *r,int phase,int rc){psmtp_phone_server *s=slot->server;phone_trace *t;size_t i;
     if(psmtp_sync_lock(&s->state))return;
     if(s->trace_serial>=PHONE_TRACE_LIMIT || s->trace_count==PHONE_TRACE_QUEUE){++s->trace_dropped;psmtp_sync_unlock(&s->state);return;}
@@ -172,7 +173,7 @@ static void buffer_free(void *p){
  * epoch change, or forced error verification. */
 static int maybe_validate(psmtp_phone_server *s,int force){
     uint32_t interval;uint64_t now;int need,rc;
-    if(!s->source.validate)return 0;
+    if(!s->source.validate || __atomic_load_n(&s->transfer_done,__ATOMIC_ACQUIRE))return 0;
     interval=s->source.validate_interval_ms;
     now=phone_now();
     need=force || !interval || !s->validated_once || s->epoch!=s->last_validate_epoch ||
@@ -249,7 +250,7 @@ static void *phone_reader_cached(psmtp_phone_server *s){
         if(!rc)__atomic_fetch_add(&s->read_bytes,(uint64_t)length,__ATOMIC_RELAXED);
         if(psmtp_sync_lock(&s->state)){phone_error(s,MTP_IO);break;}
         if(!rc){s->cache_blocks[idx].len=length;s->cache_blocks[idx].state=PHONE_CACHE_READY;s->cache_blocks[idx].stamp=++s->cache_stamp;}
-        else {s->cache_blocks[idx].state=PHONE_CACHE_EMPTY;s->cache_blocks[idx].len=0;if(!__atomic_load_n(&s->stop,__ATOMIC_ACQUIRE))phone_error(s,rc);}
+        else {s->cache_blocks[idx].state=PHONE_CACHE_EMPTY;s->cache_blocks[idx].len=0;if(!is_prefetch && !__atomic_load_n(&s->stop,__ATOMIC_ACQUIRE) && !__atomic_load_n(&s->transfer_done,__ATOMIC_ACQUIRE))phone_error(s,rc);}
         psmtp_sync_signal_locked(&s->state);psmtp_sync_unlock(&s->state);
     }
     return NULL;
@@ -273,7 +274,7 @@ static void *phone_reader(void *user){psmtp_phone_server *s=user;
         finished=phone_now();__atomic_fetch_add(&s->read_calls,1,__ATOMIC_RELAXED);if(finished>=started)__atomic_fetch_add(&s->read_ms,finished-started,__ATOMIC_RELAXED);if(!rc)__atomic_fetch_add(&s->read_bytes,(uint64_t)length,__ATOMIC_RELAXED);
         if(psmtp_sync_lock(&s->state)){phone_error(s,MTP_IO);break;}
         slot->fetching=0;if(!rc && slot->active){slot->lengths[index]=length;slot->offset+=length;slot->remaining-=length;++slot->head;if(slot->head-slot->tail>slot->high_water)slot->high_water=slot->head-slot->tail;if(!slot->remaining)slot->finished=1;}
-        if(rc){slot->finished=1;if(!__atomic_load_n(&s->stop,__ATOMIC_ACQUIRE))phone_error(s,rc);}psmtp_sync_signal_locked(&s->state);psmtp_sync_unlock(&s->state);
+        if(rc){slot->finished=1;if(!__atomic_load_n(&s->stop,__ATOMIC_ACQUIRE) && !__atomic_load_n(&s->transfer_done,__ATOMIC_ACQUIRE))phone_error(s,rc);}psmtp_sync_signal_locked(&s->state);psmtp_sync_unlock(&s->state);
     }return NULL;
 }
 static int cached_body(phone_slot *slot,const psmtp_http_request *request){
@@ -368,8 +369,10 @@ static void serve(phone_slot *slot){psmtp_phone_server *s=slot->server;psmtp_htt
     if(request.head || !package)return;
     rc=queued_body(slot,&request);
     if(rc){
-        if(rc!=MTP_DISCONNECTED && rc!=MTP_CANCELLED)phone_error(s,rc);
-        if(rc!=MTP_CANCELLED && !psmtp_sync_lock(&s->io)){int vrc=maybe_validate(s,1);psmtp_sync_unlock(&s->io);if(vrc)phone_error(s,vrc);}
+        if(!__atomic_load_n(&s->transfer_done,__ATOMIC_ACQUIRE)){
+            if(rc!=MTP_DISCONNECTED && rc!=MTP_CANCELLED)phone_error(s,rc);
+            if(rc!=MTP_CANCELLED && !psmtp_sync_lock(&s->io)){int vrc=maybe_validate(s,0);psmtp_sync_unlock(&s->io);if(vrc)phone_error(s,vrc);}
+        }
         trace_request(slot,&request,3,rc);return;
     }
     if(psmtp_sync_lock(&s->io)){phone_error(s,MTP_IO);return;}
@@ -422,20 +425,20 @@ void psmtp_phone_server_stop(psmtp_phone_server *s,int hard){unsigned i;if(!s)re
     if(s->listener>=0)(void)s->net.abort(s->listener,0);if(s->probe>=0)(void)s->net.abort(s->probe,0);
     for(i=0;i<PHONE_CLIENTS;++i)if(s->slots[i].fd>=0)(void)s->net.abort(s->slots[i].fd,0);psmtp_sync_unlock(&s->state);
 }
-int psmtp_phone_server_close(psmtp_phone_server **owner,int hard,FILE *log){psmtp_phone_server *s=owner?*owner:NULL;unsigned i;int rc;if(!s)return 0;psmtp_phone_server_stop(s,hard);
+int psmtp_phone_server_close(psmtp_phone_server **owner,int hard,FILE *log){psmtp_phone_server *s=owner?*owner:NULL;unsigned i,join_ms=hard?250u:1500u;int rc;if(!s)return 0;psmtp_phone_server_stop(s,hard);
     for(i=0;i<PHONE_CLIENTS;++i){phone_slot *slot=&s->slots[i];if(!slot->started || slot->joined)continue;
 #ifdef PSMTP_TEST_PHONE_SERVER
-        rc=phone_test_join(slot->thread,250);
+        rc=phone_test_join(slot->thread,join_ms);
 #else
-        rc=psmtp_lifecycle_join((void *)slot->thread,NULL,250);
+        rc=psmtp_lifecycle_join((void *)slot->thread,NULL,join_ms);
 #endif
         if(rc)return MTP_TIMEOUT;slot->joined=1;
     }
     if(s->reader_started && !s->reader_joined){
 #ifdef PSMTP_TEST_PHONE_SERVER
-        rc=phone_test_join(s->reader,250);
+        rc=phone_test_join(s->reader,join_ms);
 #else
-        rc=psmtp_lifecycle_join((void *)s->reader,NULL,250);
+        rc=psmtp_lifecycle_join((void *)s->reader,NULL,join_ms);
 #endif
         if(rc)return MTP_TIMEOUT;s->reader_joined=1;
     }

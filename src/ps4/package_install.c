@@ -56,7 +56,7 @@ static struct {
 struct psmtp_install_session {
     struct psmtp_install_session *next;
     psmtp_op_ref ref;mtp_client *client;mtp_copy_source phone;psmtp_pkg_source source;psmtp_pkg_info info;
-    int fd,pin,stop,owned,task,complete,started,background,background_error,source_error,temporary,source_removed,copy_seen,last_percent,last_preparing,last_bytes_known,task_stopped,attempt_ended;
+    int fd,pin,stop,owned,task,complete,bytes_complete,started,background,background_error,source_error,temporary,source_removed,copy_seen,last_percent,last_preparing,last_bytes_known,task_stopped,attempt_ended;
     psmtp_copy_file staging;
     char url[PSMTP_REMOTE_URL_MAX];FILE *log;uint32_t native_error;int install_step,base_missing;
     int remote_url;uint8_t remote_header[0x440];
@@ -423,19 +423,27 @@ int psmtp_install_begin(psmtp_install_session *s,int confirmed){
     s->install_step=PSMTP_INSTALL_START;rc=service.start(s->task);fprintf(s->log,"stage=install-start rc=0x%08x task=%d\n",(unsigned)rc,s->task);if(rc)s->native_error=(uint32_t)rc;else s->started=1;if(rc)log_install_failure(s,rc);return rc;
 }
 int psmtp_install_poll(psmtp_install_session *s,psmtp_install_report *report){
-    install_progress p;int32_t rc;memset(report,0,sizeof(*report));report->task=s->task;report->source_error=__atomic_load_n(&s->source_error,__ATOMIC_ACQUIRE);
+    install_progress p;int32_t rc;int src_err;memset(report,0,sizeof(*report));report->task=s->task;report->source_error=__atomic_load_n(&s->source_error,__ATOMIC_ACQUIRE);
     if(s->bridge){psmtp_phone_server_log(s->bridge,s->log);if(!report->source_error)report->source_error=psmtp_phone_server_error(s->bridge);report->requests=psmtp_phone_server_requests(s->bridge);}
-    if(report->source_error){s->install_step=s->direct?PSMTP_INSTALL_PHONE_TRANSFER:PSMTP_INSTALL_SOURCE_CHECK;log_install_failure(s,report->source_error);return report->source_error;}
+    src_err=report->source_error;
+    if(!s->owned){
+        if(src_err){s->install_step=s->direct?PSMTP_INSTALL_PHONE_TRANSFER:PSMTP_INSTALL_SOURCE_CHECK;log_install_failure(s,src_err);return src_err;}
+        return MTP_STATE;
+    }
+    if(src_err && !s->client && !s->background){s->install_step=s->direct?PSMTP_INSTALL_PHONE_TRANSFER:PSMTP_INSTALL_SOURCE_CHECK;log_install_failure(s,src_err);return src_err;}
     if(!s->client && !s->background){rc=source_check(s);if(rc)return rc;}
-    if(!s->owned)return MTP_STATE;
+    /* Query BGFT before failing on a phone bridge error: once BGFT already has
+     * all bytes (or finished installing), a late USB/MTP hiccup or cable unplug
+     * must not turn a successful local finalization into a false failure. */
     s->install_step=PSMTP_INSTALL_PROGRESS_QUERY;memset(&p,0,sizeof(p));rc=service.progress(s->task,&p);report->native_error=rc?(uint32_t)rc:(uint32_t)p.error;
+    report->done=p.total?p.total_transferred:p.transferred;report->total=p.total?p.total:p.length;
+    report->copy_percent=p.copy;
     if(report->native_error){s->native_error=report->native_error;if(!rc)s->install_step=PSMTP_INSTALL_PROGRESS_RESULT;
+        report->percent=s->last_percent;report->progress_known=s->last_bytes_known;
         psmtp_install_get_failure(s,MTP_IO,&report->failure);log_install_failure(s,MTP_IO);
         fprintf(s->log,"stage=install-system-error code=0x%08x transport=%s done=%" PRIu64 " total=%" PRIu64 "\n",report->native_error,s->direct?"phone-loopback":"native-storage",p.transferred,p.length);return MTP_IO;}
     /* Firmware can update aggregate bytes or local-copy percent while the
      * per-part transferred counter stays zero. Use real system values only. */
-    report->done=p.total?p.total_transferred:p.transferred;report->total=p.total?p.total:p.length;
-    report->copy_percent=p.copy;
     if(p.copy>0 && p.copy<=100)s->copy_seen=1;
     if(report->total){report->percent=(int)((long double)report->done*100/report->total);report->progress_known=1;}
     /* The native copy substage can already be 100 while aggregate bytes are
@@ -445,11 +453,19 @@ int psmtp_install_poll(psmtp_install_session *s,psmtp_install_report *report){
     if(report->preparing){report->percent=p.preparing;report->progress_known=1;}
     if(report->preparing!=s->last_preparing || (report->total!=0)!=s->last_bytes_known){s->last_percent=0;s->last_preparing=report->preparing;s->last_bytes_known=report->total!=0;}
     if(report->percent>100)report->percent=100;
-    if(p.length && p.transferred>=p.length && (!p.total || p.total_transferred>=p.total) && (!s->copy_seen || p.copy==100) && (!s->background || p.copy==100) &&
+    if(p.length && p.transferred>=p.length && (!p.total || p.total_transferred>=p.total) &&
         (!s->stream.available || s->stream.available(s->stream.user)==s->source.size)){
-        s->complete=report->complete=1;report->percent=100;report->progress_known=1;
+        if(!s->bytes_complete){s->bytes_complete=1;if(s->bridge)psmtp_phone_server_mark_transfer_done(s->bridge);}
+        if((!s->copy_seen || p.copy==100) && (!s->background || p.copy==100)){
+            s->complete=report->complete=1;report->percent=100;report->progress_known=1;
+        }else if(report->percent>=100)report->percent=99;
     }else if(report->percent>=100)report->percent=99;
     if(report->progress_known){if(report->percent<s->last_percent)report->percent=s->last_percent;else s->last_percent=report->percent;}
+    if(src_err && !s->complete && !s->bytes_complete){
+        s->install_step=s->direct?PSMTP_INSTALL_PHONE_TRANSFER:PSMTP_INSTALL_SOURCE_CHECK;
+        log_install_failure(s,src_err);
+        return src_err;
+    }
     fprintf(s->log,"stage=install-progress task=%d done=%" PRIu64 " total=%" PRIu64 " prepare=%d copy=%d percent=%d complete=%d\n",s->task,report->done,report->total,p.preparing,p.copy,report->percent,report->complete);
     return 0;
 }

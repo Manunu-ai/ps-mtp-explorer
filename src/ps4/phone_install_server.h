@@ -26,6 +26,7 @@ typedef struct {
 int psmtp_phone_server_open(psmtp_phone_server **,const psmtp_phone_source *,char *,size_t,FILE *);
 int psmtp_phone_server_error(psmtp_phone_server *);
 unsigned psmtp_phone_server_requests(psmtp_phone_server *);
+void psmtp_phone_server_mark_transfer_done(psmtp_phone_server *);
 /* Drain bounded request traces on the installer owner, never on HTTP threads. */
 void psmtp_phone_server_log(psmtp_phone_server *,FILE *);
 void psmtp_phone_server_stop(psmtp_phone_server *,int);
