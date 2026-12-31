@@ -258,6 +258,7 @@ static int resolve_phone_pkg(mtp_client *client, psmtp_op_ref *ref) {
 }
 
 static int bg_browse(void *unused, mtp_client *client, FILE *out) {
+    mtp_device_info *device;
     psmtp_op_ref ref;
     psmtp_pkg_info pkg_info;
     psmtp_install_session *session = NULL;
@@ -268,9 +269,31 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
     __atomic_store_n(&g_job.browse_entered, 1, __ATOMIC_RELEASE);
     memset(&pkg_info, 0, sizeof(pkg_info));
     memset(&report, 0, sizeof(report));
+    device = malloc(sizeof(*device));
+    if (!device) {
+        bg_signal_start(0, -1, MTP_MEMORY, 0, "Out of memory opening MTP");
+        return MTP_MEMORY;
+    }
+    rc = mtp_get_device_info(client, device);
+    free(device);
+    if (rc) {
+        char emsg[PSMTP_DAEMON_ERR_MAX];
+        snprintf(emsg, sizeof(emsg), "MTP GetDeviceInfo failed (%d, op=%04x resp=%04x)", rc, client->last_op, client->response);
+        bg_signal_start(0, -1, rc, 0, emsg);
+        return rc;
+    }
+    rc = mtp_open_session(client, 1);
+    if (rc) {
+        char emsg[PSMTP_DAEMON_ERR_MAX];
+        snprintf(emsg, sizeof(emsg), "MTP OpenSession failed (%d, resp=%04x)", rc, client->response);
+        bg_signal_start(0, -1, rc, 0, emsg);
+        return rc;
+    }
     rc = resolve_phone_pkg(client, &ref);
     if (rc) {
-        bg_signal_start(0, -1, rc, 0, "PKG not found on USB phone");
+        char emsg[PSMTP_DAEMON_ERR_MAX];
+        snprintf(emsg, sizeof(emsg), "PKG not found on USB phone (h=%u op=%04x resp=%04x)", (unsigned)g_job.req.handle, client->last_op, client->response);
+        bg_signal_start(0, -1, rc, 0, emsg);
         return rc;
     }
     rc = psmtp_install_prepare(&session, &ref, client, &pkg_info, out);
