@@ -314,9 +314,14 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
     }
     rc = psmtp_install_begin(session, 1);
     if (rc) {
-        native_err = psmtp_install_native_error(session);
+        psmtp_install_failure fail;
+        char emsg[PSMTP_DAEMON_ERR_MAX];
+        psmtp_install_get_failure(session, rc, &fail);
+        native_err = fail.native_error ? fail.native_error : psmtp_install_native_error(session);
         (void)psmtp_install_close_session(&session, 1, &native_err);
-        bg_signal_start(0, -1, rc, native_err, "BGFT register/start failed");
+        snprintf(emsg, sizeof(emsg), "BGFT %s failed (p=%d id=%.9s t=%d sz=%" PRIu64 ")",
+                 psmtp_install_step_name(fail.step), fail.patch, fail.title_id, fail.task, pkg_info.size);
+        bg_signal_start(0, -1, rc, native_err, emsg);
         return rc;
     }
     if (!psmtp_install_poll(session, &report)) {
