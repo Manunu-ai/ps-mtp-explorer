@@ -17,6 +17,7 @@
 #include "psmtp/diagnostic.h"
 #include "psmtp/navigator.h"
 #include "psmtp/ui_format.h"
+#include <fcntl.h>
 #include <inttypes.h>
 #include <orbis/Net.h>
 #include <orbis/Sysmodule.h>
@@ -24,6 +25,8 @@
 #include <orbis/libkernel.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define BG_SYSMOD_SYSTEM_SERVICE 0x80000010u
 #define BG_SYSMOD_USER_SERVICE   0x80000011u
@@ -83,6 +86,21 @@ int psmtp_daemon_boost_get(void) {
 static uint64_t bg_now_ms(void) {
     struct timespec ts = {0};
     return psmtp_monotonic_time(&ts) ? 0 : (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void bg_queue_log(unsigned pos, unsigned total, const char *step, int rc, uint32_t nat, int pct, int close_rc, const char *extra) {
+    char line[256];
+    int fd, n;
+    (void)mkdir("/data/psmtp-next", 0755);
+    fd = open("/data/psmtp-next/daemon-queue.txt", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+    if (fd < 0) return;
+    n = snprintf(line, sizeof(line), "%u/%u step=%s rc=%d nat=0x%08" PRIx32 " pct=%d close=%d %s\n",
+                 pos, total, step ? step : "?", rc, nat, pct, close_rc, extra ? extra : "");
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1u;
+        (void)write(fd, line, len);
+    }
+    (void)close(fd);
 }
 
 static void bg_set_error_locked(int app_err, uint32_t native_err, const char *msg) {
@@ -282,8 +300,14 @@ static int bg_pop_next_locked(void) {
 
 static int bg_browse(void *unused, mtp_client *client, FILE *out) {
     mtp_device_info *device;
-    int rc, close_rc, first_item = 1;
+    int rc, close_rc = 0, first_item = 1;
+    char last_fail_msg[PSMTP_DAEMON_ERR_MAX];
+    last_fail_msg[0] = 0;
     (void)unused;
+    if (!psmtp_sync_lock(&g_job.lock)) {
+        first_item = !g_job.start_done;
+        psmtp_sync_unlock(&g_job.lock);
+    }
     __atomic_store_n(&g_job.browse_entered, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_job.need_reconnect, 0, __ATOMIC_RELEASE);
     device = malloc(sizeof(*device));
@@ -412,6 +436,12 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
             sceKernelUsleep((report.percent >= 95 || (report.total && report.done >= report.total)) ? 250000u : 1000000u);
         }
         close_rc = psmtp_install_close_session(&session, !install_complete, &native_err);
+        /* If bridge teardown timed out, retry briefly so client hooks are fully
+         * released before the next queued item tries to open a new HTTP bridge. */
+        for (int tries = 0; close_rc == MTP_TIMEOUT && session && tries < 4; ++tries) {
+            sceKernelUsleep(500000u);
+            close_rc = psmtp_install_close_session(&session, !install_complete, &native_err);
+        }
         /* A slow/timed-out HTTP bridge teardown after BGFT reported 100% complete
          * must never turn a finished installation into a failure. */
         if (!install_complete && !rc && close_rc) {
@@ -422,6 +452,12 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
             snprintf(emsg, sizeof(emsg), "%s rc=%d nat=0x%08x %d%%", last_step, rc, native_err, last_percent);
         }
     item_setup_failed:
+        bg_queue_log(cur_pos, cur_total, install_complete ? "ok" : last_step,
+                     install_complete ? 0 : rc, native_err, install_complete ? 100 : last_percent, close_rc,
+                     install_complete ? "" : emsg);
+        if (!install_complete) {
+            snprintf(last_fail_msg, sizeof(last_fail_msg), "%s", emsg);
+        }
         if (!install_complete && first_item) {
             int more = 0;
             if (rc == MTP_CANCELLED || rc == MTP_NO_SPACE || rc == MTP_DISCONNECTED || client->poisoned) {
@@ -499,17 +535,24 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
                 return rc;
             }
         }
+        int hooks_dirty = (client->control_user || client->io_checkpoint || client->paused_ms || client->io_owner);
         /* Check if more items are queued before exiting the USB session. */
-        int has_next = 0;
+        int has_next = 0, hooks_blocked_more = 0;
         unsigned failed_cnt = 0;
         if (!psmtp_sync_lock(&g_job.lock)) {
             cur_pos = g_job.q_pos ? g_job.q_pos : 1u;
             cur_total = g_job.q_total ? g_job.q_total : 1u;
             failed_cnt = g_job.q_failed;
-            if (g_job.q_count > 0 && !psmtp_daemon_stopping()) {
+            if (g_job.q_count > 0 && !psmtp_daemon_stopping() && !hooks_dirty) {
                 has_next = bg_pop_next_locked();
             } else {
-                if (install_complete && failed_cnt == 0) {
+                if (hooks_dirty && g_job.q_count > 0) {
+                    hooks_blocked_more = 1;
+                    g_job.q_count = 0;
+                    snprintf(last_fail_msg, sizeof(last_fail_msg), "bridge busy close=%d", close_rc);
+                    g_job.state = PSMTP_DAEMON_STATE_ERROR;
+                    bg_set_error_locked(MTP_STATE, 0, last_fail_msg);
+                } else if (install_complete && failed_cnt == 0) {
                     g_job.state = PSMTP_DAEMON_STATE_COMPLETE;
                     g_job.percent = 100;
                     g_job.progress_known = 1;
@@ -518,7 +561,8 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
                     g_job.state = PSMTP_DAEMON_STATE_COMPLETE;
                     g_job.percent = 100;
                     g_job.progress_known = 1;
-                    snprintf(emsg, sizeof(emsg), "%u/%u ok, %u failed", cur_total - failed_cnt, cur_total, failed_cnt);
+                    snprintf(emsg, sizeof(emsg), "%u/%u ok (%s)", cur_total - failed_cnt, cur_total,
+                             last_fail_msg[0] ? last_fail_msg : "err");
                     bg_set_error_locked(0, native_err, emsg);
                 } else {
                     g_job.state = PSMTP_DAEMON_STATE_ERROR;
@@ -527,12 +571,20 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
             }
             psmtp_sync_unlock(&g_job.lock);
         }
+        if (hooks_blocked_more) {
+            bg_queue_log(cur_pos, cur_total, "hooks-dirty", MTP_STATE, 0, last_percent, close_rc,
+                         "stopped before next item");
+            (void)psmtp_notify("USB BG queue paused: previous bridge stayed busy.", out);
+            return MTP_STATE;
+        }
         if (has_next) {
             if (!install_complete) {
                 char nmsg[192];
-                snprintf(nmsg, sizeof(nmsg), "USB BG %u/%u failed (%s %d). Continuing...", cur_pos, cur_total, last_step, rc);
+                snprintf(nmsg, sizeof(nmsg), "USB BG %u/%u failed (%s %d 0x%08x). Next...", cur_pos, cur_total, last_step, rc, native_err);
                 (void)psmtp_notify(nmsg, out);
             }
+            /* Let BGFT and Android MTP settle between queued packages. */
+            sceKernelUsleep(1000000u);
             if (client->poisoned) {
                 __atomic_store_n(&g_job.need_reconnect, 1, __ATOMIC_RELEASE);
                 return MTP_DISCONNECTED;
@@ -544,9 +596,11 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
             if (failed_cnt == 0)
                 snprintf(fmsg, sizeof(fmsg), "USB BG queue complete (%u/%u installed).", cur_total, cur_total);
             else if (failed_cnt < cur_total)
-                snprintf(fmsg, sizeof(fmsg), "USB BG queue finished (%u/%u ok, %u failed).", cur_total - failed_cnt, cur_total, failed_cnt);
+                snprintf(fmsg, sizeof(fmsg), "USB BG queue %u/%u ok; err: %.96s", cur_total - failed_cnt, cur_total,
+                         last_fail_msg[0] ? last_fail_msg : "unknown");
             else
-                snprintf(fmsg, sizeof(fmsg), "USB BG queue failed (%u/%u failed).", failed_cnt, cur_total);
+                snprintf(fmsg, sizeof(fmsg), "USB BG queue failed (%u/%u): %.96s", failed_cnt, cur_total,
+                         last_fail_msg[0] ? last_fail_msg : "unknown");
             (void)psmtp_notify(fmsg, out);
         } else if (install_complete) {
             (void)psmtp_notify("USB background install complete.", out);

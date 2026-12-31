@@ -458,8 +458,11 @@ int psmtp_phone_server_close(psmtp_phone_server **owner,int hard,FILE *log){psmt
         s->net_owned=0;
     }
     if(s->module_loaded){
-#ifdef PSMTP_TEST_PHONE_SERVER
+#if defined(PSMTP_TEST_PHONE_SERVER)
         rc=phone_test_module_unload();
+#elif defined(PSMTP_DAEMON_BUILD)
+        /* The resident daemon owns ORBIS_SYSMODULE_INTERNAL_NET for its IPC listener. */
+        rc=0;
 #else
         rc=sceSysmoduleUnloadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
 #endif
