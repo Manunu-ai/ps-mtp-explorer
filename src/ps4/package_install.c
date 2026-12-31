@@ -67,6 +67,7 @@ struct psmtp_install_session {
 static psmtp_install_session *sessions;
 static psmtp_install_failure pending_failure;static int failure_pending;
 #ifdef PSMTP_DAEMON_BUILD
+#include "bg_daemon_proto.h"
 static char daemon_reg_diag[PSMTP_DAEMON_ERR_MAX];
 const char *psmtp_install_daemon_diag(void){return daemon_reg_diag;}
 static void daemon_diag_append(const char *tag,int32_t rc){
