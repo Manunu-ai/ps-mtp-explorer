@@ -68,4 +68,7 @@ void psmtp_install_stop(void);
 int psmtp_install_retained(void);
 int psmtp_install_phone_borrowed(void);
 int psmtp_install_shutdown(FILE *);
+#ifdef PSMTP_DAEMON_BUILD
+const char *psmtp_install_daemon_diag(void);
+#endif
 #endif

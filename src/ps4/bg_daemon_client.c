@@ -203,7 +203,7 @@ static int cli_parse_i32(const char *s) {
 }
 
 int psmtp_daemon_status(psmtp_daemon_status_info *out, FILE *log) {
-    char body[1024], tmp[PSMTP_DAEMON_NAME_MAX * 2u + 4u];
+    char body[1280], tmp[PSMTP_DAEMON_NAME_MAX * 2u + 4u];
     int status = 0;
     (void)log;
     memset(out, 0, sizeof(*out));
@@ -516,7 +516,7 @@ int psmtp_daemon_start_install(const psmtp_daemon_install_req *req, psmtp_daemon
     char name_hex[PSMTP_DAEMON_NAME_MAX * 2u + 2u];
     char mod_hex[PSMTP_DAEMON_MODIFIED_MAX * 2u + 2u];
     char path_hex[PSMTP_DAEMON_PATH_MAX * 2u + 2u];
-    char body[3584], resp[512], tmp[PSMTP_DAEMON_ERR_MAX * 2u + 4u];
+    char body[3584], resp[640], tmp[PSMTP_DAEMON_ERR_MAX * 2u + 4u];
     int status = 0, n;
     (void)log;
     memset(reply, 0, sizeof(*reply));

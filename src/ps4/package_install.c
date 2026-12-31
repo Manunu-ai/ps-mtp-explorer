@@ -66,6 +66,29 @@ struct psmtp_install_session {
 };
 static psmtp_install_session *sessions;
 static psmtp_install_failure pending_failure;static int failure_pending;
+#ifdef PSMTP_DAEMON_BUILD
+static char daemon_reg_diag[PSMTP_DAEMON_ERR_MAX];
+const char *psmtp_install_daemon_diag(void){return daemon_reg_diag;}
+static void daemon_diag_append(const char *tag,int32_t rc){
+    size_t used=strlen(daemon_reg_diag);
+    if(used+16>=sizeof(daemon_reg_diag))return;
+    if(rc)snprintf(daemon_reg_diag+used,sizeof(daemon_reg_diag)-used," %s=%x",tag,(unsigned)rc);
+    else snprintf(daemon_reg_diag+used,sizeof(daemon_reg_diag)-used," %s=0",tag);
+}
+static void daemon_safe_name(const char *src,char *out,size_t cap){
+    size_t n=0,i=0,len=src?strlen(src):0;
+    if(!cap)return;
+    if(len>=4 && src[len-4]=='.')len-=4;
+    while(i<len && n+1<cap && n<60){
+        unsigned char c=(unsigned char)src[i++];
+        if((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c==' '||c=='-'||c=='_'||c=='.')out[n++]=(char)c;
+        else if(c=='['||c==']'||c=='('||c==')'){if(n && out[n-1]!=' ')out[n++]=' ';}
+    }
+    while(n && out[n-1]==' ')--n;
+    out[n]=0;
+    if(!n)snprintf(out,cap,"%s","PS4 Package");
+}
+#endif
 void psmtp_install_get_failure(const psmtp_install_session *s,int rc,psmtp_install_failure *out){
     memset(out,0,sizeof(*out));out->app_error=rc;if(!s)return;
     out->native_error=s->native_error;out->step=s->install_step;out->patch=s->info.patch;out->base_missing=s->base_missing;out->task=s->task;memcpy(out->title_id,s->info.title_id,sizeof(out->title_id));
@@ -306,8 +329,23 @@ int psmtp_install_begin(psmtp_install_session *s,int confirmed){
          * queries keep the established storage registration path usable. */
         if(!query && !exists){s->base_missing=1;log_install_failure(s,MTP_UNSUPPORTED);return MTP_UNSUPPORTED;}
     }
+    int32_t iu_rc=-1,fg_user=-1,fg_rc=-1;
+#ifdef PSMTP_DAEMON_BUILD
+    daemon_reg_diag[0]=0;
+    iu_rc=sceUserServiceGetInitialUser(&user);
+    rc=iu_rc;
+    {
+        int32_t (*fg_fn)(int32_t *)=NULL;
+        int um=find_module("libSceUserService");
+        if(um>=0 && !symbol(um,"sceUserServiceGetForegroundUser",&fg_fn,sizeof(fg_fn)) && fg_fn)
+            fg_rc=fg_fn(&fg_user);
+    }
+    if(iu_rc && fg_rc){s->native_error=(uint32_t)iu_rc;snprintf(daemon_reg_diag,sizeof(daemon_reg_diag),"iu=%x fg=%x",(unsigned)iu_rc,(unsigned)fg_rc);return iu_rc;}
+#else
     rc=sceUserServiceGetInitialUser(&user);if(rc){s->native_error=(uint32_t)rc;return rc;}
-    memset(&params,0,sizeof(params));params.user=user;params.entitlement=5;params.id=s->info.content_id;params.url=s->url;params.name=s->ref.name;params.icon="";params.scenario="0";params.type=s->info.package_type;params.subtype="";params.size=s->source.size;params.option=0x10000;
+    (void)iu_rc;(void)fg_user;(void)fg_rc;
+#endif
+    memset(&params,0,sizeof(params));params.user=(rc==0)?user:fg_user;params.entitlement=5;params.id=s->info.content_id;params.url=s->url;params.name=s->ref.name;params.icon="";params.scenario="0";params.type=s->info.package_type;params.subtype="";params.size=s->source.size;params.option=0x10000;
     if(s->direct || s->remote_url){int module=find_module("libSceBgft");
         service.url=NULL;s->install_step=PSMTP_INSTALL_REGISTER;
         if(symbol(module,s->info.patch?"sceBgftServiceIntDebugDownloadRegisterPkg":"sceBgftServiceIntDownloadRegisterTask",&service.url,sizeof(service.url))){log_install_failure(s,MTP_UNSUPPORTED);return MTP_UNSUPPORTED;}
@@ -324,7 +362,59 @@ int psmtp_install_begin(psmtp_install_session *s,int confirmed){
     }
     s->install_step=PSMTP_INSTALL_REGISTER;
     {int32_t task=-1;
+#ifdef PSMTP_DAEMON_BUILD
+        if(s->direct){
+            int32_t best_user=(fg_rc==0)?fg_user:((iu_rc==0)?user:0);
+            char safe_name[64];
+            daemon_safe_name(s->ref.name,safe_name,sizeof(safe_name));
+            snprintf(daemon_reg_diag,sizeof(daemon_reg_diag),"i=%x f=%x %s",
+                     (unsigned)(iu_rc==0?user:iu_rc),(unsigned)(fg_rc==0?fg_user:fg_rc),s->info.package_type);
+            rc=(int32_t)0x80990004u;
+            if(iu_rc==0){
+                params.user=user;params.name=s->ref.name;task=-1;
+                rc=service.url(&params,&task);daemon_diag_append("uI",rc);
+            }
+            if(rc==(int32_t)0x80990004u && fg_rc==0 && (iu_rc!=0 || fg_user!=user)){
+                params.user=fg_user;params.name=s->ref.name;task=-1;
+                rc=service.url(&params,&task);daemon_diag_append("uF",rc);
+            }
+            if(rc==(int32_t)0x80990004u && (iu_rc!=0 || user!=0) && (fg_rc!=0 || fg_user!=0)){
+                params.user=0;params.name=s->ref.name;task=-1;
+                rc=service.url(&params,&task);daemon_diag_append("u0",rc);
+            }
+            if(rc==(int32_t)0x80990004u){
+                params.user=best_user;params.name=safe_name;task=-1;
+                rc=service.url(&params,&task);daemon_diag_append("uN",rc);
+            }
+            if(rc==(int32_t)0x80990004u){
+                install_storage_param local;
+                memset(&local,0,sizeof(local));
+                local.param.user=0;local.param.entitlement=5;local.param.id="";
+                local.param.url=s->url;local.param.name=safe_name;local.param.icon="";
+                local.param.scenario="0";local.param.option=0x10000u;local.slot=0;
+                task=-1;rc=service.storage(&local,&task);daemon_diag_append("s1",rc);
+                if(rc==(int32_t)0x80990004u && fg_rc==0 && fg_user!=0){
+                    local.param.user=fg_user;task=-1;
+                    rc=service.storage(&local,&task);daemon_diag_append("sF",rc);
+                }
+                if(rc==(int32_t)0x80990004u){
+                    local.param.user=0;local.param.option=0x2u;task=-1;
+                    rc=service.storage(&local,&task);daemon_diag_append("s2",rc);
+                }
+            }
+            if(rc==(int32_t)0x80990004u && !s->info.patch){
+                int32_t (*dbg_reg)(install_param *,int32_t *)=NULL;
+                int mod=find_module("libSceBgft");
+                if(mod>=0 && !symbol(mod,"sceBgftServiceIntDebugDownloadRegisterPkg",&dbg_reg,sizeof(dbg_reg)) && dbg_reg){
+                    params.user=best_user;params.name=safe_name;task=-1;
+                    rc=dbg_reg(&params,&task);daemon_diag_append("pD",rc);
+                }
+            }
+        }else if(s->remote_url)rc=service.url(&params,&task);
+        else {install_storage_param local={0};local.param=params;local.slot=0;rc=service.storage(&local,&task);}
+#else
         if(s->direct || s->remote_url)rc=service.url(&params,&task);else {install_storage_param local={0};local.param=params;local.slot=0;rc=service.storage(&local,&task);}
+#endif
         fprintf(s->log,"stage=install-register rc=0x%08x task=%d bytes=%" PRIu64 " phone=%d remote=%d patch=%d transport=%s\n",(unsigned)rc,task,s->source.size,s->client!=NULL,s->remote_url,s->info.patch,transport);
         /* A failed registration can return someone else's existing task ID. */
         if(rc){s->native_error=(uint32_t)rc;log_install_failure(s,rc);return rc;}if(task<0)return MTP_PROTOCOL;s->task=task;s->owned=1;}

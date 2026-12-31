@@ -319,8 +319,8 @@ static int bg_browse(void *unused, mtp_client *client, FILE *out) {
         psmtp_install_get_failure(session, rc, &fail);
         native_err = fail.native_error ? fail.native_error : psmtp_install_native_error(session);
         (void)psmtp_install_close_session(&session, 1, &native_err);
-        snprintf(emsg, sizeof(emsg), "BGFT %s failed (p=%d id=%.9s t=%d sz=%" PRIu64 ")",
-                 psmtp_install_step_name(fail.step), fail.patch, fail.title_id, fail.task, pkg_info.size);
+        snprintf(emsg, sizeof(emsg), "%s p=%d %s",
+                 psmtp_install_step_name(fail.step), fail.patch, psmtp_install_daemon_diag());
         bg_signal_start(0, -1, rc, native_err, emsg);
         return rc;
     }
@@ -529,7 +529,7 @@ static int parse_install_req(const char *body, psmtp_daemon_install_req *req) {
 }
 
 static void handle_status(bg_net_api *net, int fd) {
-    char body[1024], name_hex[PSMTP_DAEMON_NAME_MAX * 2u + 2u], err_hex[PSMTP_DAEMON_ERR_MAX * 2u + 2u];
+    char body[1280], name_hex[PSMTP_DAEMON_NAME_MAX * 2u + 2u], err_hex[PSMTP_DAEMON_ERR_MAX * 2u + 2u];
     int state = 0, task = -1, percent = 0, known = 0, preparing = 0, app_err = 0;
     uint32_t native_err = 0;
     uint64_t done = 0, total = 0;
@@ -639,7 +639,7 @@ static void handle_install(bg_net_api *net, int fd, const char *body) {
         snprintf(resp, sizeof(resp), "ok=1\ntask=%d\n", task);
         send_http(net, fd, 200, "OK", resp);
     } else {
-        char err_hex[PSMTP_DAEMON_ERR_MAX * 2u + 2u], resp[512];
+        char err_hex[PSMTP_DAEMON_ERR_MAX * 2u + 2u], resp[640];
         (void)psmtp_daemon_hex_encode(err_msg, err_hex, sizeof(err_hex));
         snprintf(resp, sizeof(resp), "ok=0\nbusy=0\napp_error=%d\nnative_error=%08" PRIx32 "\nerror=%s\n",
                  app_err, native_err, err_hex);
