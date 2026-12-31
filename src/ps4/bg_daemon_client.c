@@ -12,6 +12,7 @@
 #include "optional_module.h"
 #include "psmtp/mtp.h"
 #include "../../third_party/libjbc/libjbc.h"
+#include "embedded_daemon.inc"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -272,28 +273,59 @@ static ssize_t read_exact_up_to(int fd, uint8_t *buf, size_t cap) {
     return (ssize_t)total;
 }
 
-static int files_equal(const char *a, const char *b) {
-    int64_t sa = file_size_of(a), sb = file_size_of(b);
-    int fa, fb, eq = 1;
-    uint8_t *xa, *xb;
-    if (sa <= 0 || sa != sb) return 0;
-    fa = open(a, O_RDONLY | O_CLOEXEC);
-    fb = open(b, O_RDONLY | O_CLOEXEC);
-    xa = malloc(65536u);
-    xb = malloc(65536u);
-    if (fa < 0 || fb < 0 || !xa || !xb) eq = 0;
-    while (eq) {
-        ssize_t na = read_exact_up_to(fa, xa, 65536u);
-        ssize_t nb = read_exact_up_to(fb, xb, 65536u);
-        if (na != nb || na < 0) { eq = 0; break; }
-        if (na == 0) break;
-        if (memcmp(xa, xb, (size_t)na) != 0) eq = 0;
+static int file_equals_buf(const char *path, const uint8_t *data, size_t len) {
+    int64_t sz = file_size_of(path);
+    int fd, eq = 1;
+    uint8_t *buf;
+    size_t off = 0;
+    if (sz < 0 || (uint64_t)sz != (uint64_t)len) return 0;
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    buf = malloc(65536u);
+    if (fd < 0 || !buf) eq = 0;
+    while (eq && off < len) {
+        size_t chunk = len - off;
+        if (chunk > 65536u) chunk = 65536u;
+        ssize_t got = read_exact_up_to(fd, buf, chunk);
+        if (got <= 0 || (size_t)got != chunk || memcmp(buf, data + off, chunk) != 0) {
+            eq = 0;
+            break;
+        }
+        off += chunk;
     }
-    if (fa >= 0) (void)close(fa);
-    if (fb >= 0) (void)close(fb);
-    free(xa);
-    free(xb);
+    if (fd >= 0) (void)close(fd);
+    free(buf);
     return eq;
+}
+
+static int write_buf_raw(const char *dst, const uint8_t *data, size_t len) {
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0777);
+    int ok = -1;
+    size_t off = 0;
+    if (out < 0) return -1;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > 262144u) chunk = 262144u;
+        ssize_t w = write(out, data + off, chunk);
+        if (w < 0) { if (errno == EINTR) continue; goto done; }
+        if (w == 0) { errno = EIO; goto done; }
+        off += (size_t)w;
+    }
+    if (fsync(out)) goto done;
+    ok = 0;
+done:
+    if (close(out)) ok = -1;
+    return ok;
+}
+
+static int put_buf_atomic(const uint8_t *data, size_t len, const char *dst) {
+    char tmp[320];
+    snprintf(tmp, sizeof(tmp), "%s.new", dst);
+    if (write_buf_raw(tmp, data, len)) return -1;
+    (void)unlink(dst);
+    if (!rename(tmp, dst)) return 0;
+    int rc = write_buf_raw(dst, data, len);
+    (void)unlink(tmp);
+    return rc;
 }
 
 static int copy_file_raw(const char *src, const char *dst) {
@@ -323,31 +355,6 @@ done:
     return ok;
 }
 
-static int put_file_atomic(const char *src, const char *dst) {
-    char tmp[320];
-    snprintf(tmp, sizeof(tmp), "%s.new", dst);
-    if (copy_file_raw(src, tmp)) return -1;
-    (void)unlink(dst);
-    if (!rename(tmp, dst)) return 0;
-    int rc = copy_file_raw(src, dst);
-    (void)unlink(tmp);
-    return rc;
-}
-
-static const char *find_daemon_src(void) {
-    static const char *const candidates[] = {
-        "/mnt/sandbox/pfsmnt/NUEX00002-app0/assets/misc/daemon.bin",
-        "/mnt/sandbox/pfsmnt/NUEX00002-app0-patch0-union/assets/misc/daemon.bin",
-        "/app0/assets/misc/daemon.bin",
-        NULL
-    };
-    size_t i;
-    for (i = 0; candidates[i]; ++i) {
-        if (file_size_of(candidates[i]) > 0) return candidates[i];
-    }
-    return NULL;
-}
-
 static int lnc_launch_daemon(void) {
     cli_lnc_param p;
     if (!s_lnc_ready) {
@@ -375,7 +382,6 @@ static int wait_daemon(int want_up, unsigned ms) {
 
 int psmtp_daemon_ensure(FILE *log, char *err_out, size_t err_cap) {
     psmtp_daemon_status_info st;
-    const char *src;
     int attempt, last_launch = 0;
     (void)log;
     if (err_out && err_cap) err_out[0] = 0;
@@ -388,12 +394,7 @@ int psmtp_daemon_ensure(FILE *log, char *err_out, size_t err_cap) {
         (void)cli_http("POST", "/quit", "", NULL, 0, NULL, 500u, 1000u);
         (void)wait_daemon(0, 8000u);
     }
-    src = find_daemon_src();
-    if (!src) {
-        if (err_out && err_cap) snprintf(err_out, err_cap, "daemon.bin missing (app0/pfsmnt)");
-        return 0;
-    }
-    if (!files_equal(src, PSMTP_DAEMON_DIR "/eboot.bin") ||
+    if (!file_equals_buf(PSMTP_DAEMON_DIR "/eboot.bin", psmtp_embedded_daemon, psmtp_embedded_daemon_len) ||
         file_size_of(PSMTP_DAEMON_DIR "/sce_sys/param.sfo") <= 0) {
         jbc_cred saved, root;
         int elevated = 0, mnt_rc = 0, ok = 0, copy_err = 0, sfo_err = 0;
@@ -416,7 +417,7 @@ int psmtp_daemon_ensure(FILE *log, char *err_out, size_t err_cap) {
             (void)mkdir(PSMTP_DAEMON_DIR, 0777);
             (void)mkdir(PSMTP_DAEMON_DIR "/sce_sys", 0777);
             errno = 0;
-            ok = !put_file_atomic(src, PSMTP_DAEMON_DIR "/eboot.bin");
+            ok = !put_buf_atomic(psmtp_embedded_daemon, psmtp_embedded_daemon_len, PSMTP_DAEMON_DIR "/eboot.bin");
             if (!ok) copy_err = errno;
             if (file_size_of(PSMTP_DAEMON_DIR "/sce_sys/param.sfo") <= 0) {
                 errno = 0;

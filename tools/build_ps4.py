@@ -82,6 +82,18 @@ def write_daemon_build_id(output):
     (output / 'daemon_build_id.h').write_text(f'#define PSMTP_DAEMON_BUILD_ID "{build_id}"\n', encoding='ascii')
     return build_id
 
+def write_embedded_daemon_inc(daemon_bin, output):
+    raw = Path(daemon_bin).read_bytes()
+    lines = ['/* Generated from assets/misc/daemon.bin. */',
+             'static const uint8_t psmtp_embedded_daemon[] = {']
+    for i in range(0, len(raw), 16):
+        chunk = ', '.join(f'0x{b:02x}' for b in raw[i:i+16])
+        lines.append(f'    {chunk},')
+    lines.append('};')
+    lines.append(f'static const size_t psmtp_embedded_daemon_len = {len(raw)}u;')
+    lines.append('')
+    (output / 'embedded_daemon.inc').write_text('\n'.join(lines), encoding='ascii')
+
 # These units contain HEN kernel callbacks/assembly that cannot use userland
 # stack guards. All standard application and image-decoder units stay protected.
 STACK_PROTECTOR_EXCLUSIONS = {
@@ -282,6 +294,50 @@ def main():
         'runtime_provider': 'OpenOrbis SDK libc.a; verify guard/init/fail in final ELF',
         'languages': ['C'],
     }
+    standalone = args.ld or (str(llvm18.parent/'ld.lld.exe') if llvm18.exists() and not args.cc else shutil.which('ld.lld'))
+    if standalone or is_zig:
+        linker = [standalone] if standalone else [cc[0], 'ld.lld']
+        report['linker_version'] = run('linker version',linker+['--version']).strip()
+        report['linker_sha256'] = sha(linker[0]) if Path(linker[0]).is_file() else None
+    # Build and sign resident VSH daemon (NUEX00003) BEFORE app so eboot.bin embeds it directly.
+    daemon_dir = output/'daemon-objs'
+    daemon_dir.mkdir(exist_ok=True)
+    daemon_flags = flags + ['-DPSMTP_DAEMON_BUILD=1', '-I'+str(output)]
+    daemon_objects = []
+    for source in DAEMON_SOURCES:
+        obj = daemon_dir / (source.replace('/', '_') + '.o')
+        run('compile daemon '+source, cc+daemon_flags+['-c', ROOT/source, '-o', obj])
+        daemon_objects.append(obj)
+    daemon_elf = output/'daemon.elf'
+    daemon_libs = [str(sdk/'lib/libc.a')] + ['-l'+x for x in ['kernel', 'SceUserService', 'SceSysmodule', 'SceSystemService', 'SceNet', 'SceNetCtl']]
+    if standalone or is_zig:
+        daemon_link = linker+['-m', 'elf_x86_64', '-pie', '--script', ROOT/'src/ps4/link.x', '--eh-frame-hdr',
+                '-z','max-page-size=0x4000',
+                '-L'+str(sdk/'lib'), sdk/'lib/crt1.o']+daemon_objects+daemon_libs+['-o', daemon_elf]
+    else:
+        daemon_link = cc+['-target', target, '-nostdlib', '-pie', '-Wl,--script='+str(ROOT/'src/ps4/link.x'),
+                '-Wl,--eh-frame-hdr', '-Wl,-z,max-page-size=0x4000', '-L'+str(sdk/'lib'),
+                sdk/'lib/crt1.o']+daemon_objects+daemon_libs+['-o', daemon_elf]
+    if args.production:
+        daemon_link += ['--strip-debug'] if standalone or is_zig else ['-Wl,--strip-debug']
+    run('link daemon ELF', daemon_link)
+    daemon_data = daemon_elf.read_bytes()
+    if daemon_data[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', daemon_data, 16)[0] != 3:
+        raise SystemExit('Unexpected daemon ELF output')
+    report['daemon'] = {'title_id': 'NUEX00003', 'build_id': daemon_build_id, 'sha256': sha(daemon_elf), 'bytes': len(daemon_data)}
+    plat = 'windows' if os.name == 'nt' else ('macos' if sys.platform == 'darwin' else 'linux')
+    ext = '.exe' if os.name == 'nt' else ''
+    fself_tool = sdk/'bin'/plat/('create-fself'+ext)
+    if plat == 'macos' and not fself_tool.is_file(): fself_tool = sdk/'bin'/plat/'create-fself-macos'
+    daemon_bin_path = output/'package/assets/misc/daemon.bin'
+    daemon_bin_path.parent.mkdir(parents=True, exist_ok=True)
+    run('convert daemon ELF to elevated fake SELF', [fself_tool,'-in','daemon.elf','-out','daemon.oelf',
+        '-eboot','package/assets/misc/daemon.bin','-paid','0x3800000000000011','-authinfo',DAEMON_AUTHINFO],cwd=output)
+    daemon_self = daemon_bin_path.read_bytes()
+    if daemon_self[:4] != bytes.fromhex('4f153d1d') or b'\x7fELF' not in daemon_self[:1024]:
+        raise SystemExit('Unexpected daemon fake SELF structure')
+    report['daemon_conversion'] = converted_image(output/'daemon.oelf', daemon_bin_path)
+    write_embedded_daemon_inc(daemon_bin_path, output)
     for source in active_sources:
         obj = output / (source.replace('/', '_') + '.o')
         compile_flags=flags
@@ -315,11 +371,7 @@ def main():
     run('archive BearSSL',archive_tool+['rcs', archive.name]+[obj.name for obj in bear_objects],cwd=bear_dir)
     elf = output/'psmtp.elf'
     libs = [*map(str,archive_libraries),str(archive),str(sdk/'lib/libc.a')] + ['-l'+x for x in ['kernel', 'SceAudioOut', 'SceVideoOut', 'SceGnmDriver', 'ScePad', 'SceUserService', 'SceSysmodule', 'SceSystemService','SceNet','SceNetCtl','SceLncUtil']]
-    standalone = args.ld or (str(llvm18.parent/'ld.lld.exe') if llvm18.exists() and not args.cc else shutil.which('ld.lld'))
     if standalone or is_zig:
-        linker = [standalone] if standalone else [cc[0], 'ld.lld']
-        report['linker_version'] = run('linker version',linker+['--version']).strip()
-        report['linker_sha256'] = sha(linker[0]) if Path(linker[0]).is_file() else None
         link = linker+['-m', 'elf_x86_64', '-pie', '--script', ROOT/'src/ps4/link.x', '--eh-frame-hdr',
                 '-z','max-page-size=0x4000',
                 '-L'+str(sdk/'lib'), sdk/'lib/crt1.o']+objects+libs+['-o', elf]
@@ -330,32 +382,6 @@ def main():
     if args.production:
         link += ['--strip-debug'] if standalone or is_zig else ['-Wl,--strip-debug']
     run('link PS4 ELF', link)
-    # Build resident VSH daemon (NUEX00003) into an isolated object directory.
-    daemon_dir = output/'daemon-objs'
-    daemon_dir.mkdir(exist_ok=True)
-    daemon_flags = flags + ['-DPSMTP_DAEMON_BUILD=1', '-I'+str(output)]
-    daemon_objects = []
-    for source in DAEMON_SOURCES:
-        obj = daemon_dir / (source.replace('/', '_') + '.o')
-        run('compile daemon '+source, cc+daemon_flags+['-c', ROOT/source, '-o', obj])
-        daemon_objects.append(obj)
-    daemon_elf = output/'daemon.elf'
-    daemon_libs = [str(sdk/'lib/libc.a')] + ['-l'+x for x in ['kernel', 'SceUserService', 'SceSysmodule', 'SceSystemService', 'SceNet', 'SceNetCtl']]
-    if standalone or is_zig:
-        daemon_link = linker+['-m', 'elf_x86_64', '-pie', '--script', ROOT/'src/ps4/link.x', '--eh-frame-hdr',
-                '-z','max-page-size=0x4000',
-                '-L'+str(sdk/'lib'), sdk/'lib/crt1.o']+daemon_objects+daemon_libs+['-o', daemon_elf]
-    else:
-        daemon_link = cc+['-target', target, '-nostdlib', '-pie', '-Wl,--script='+str(ROOT/'src/ps4/link.x'),
-                '-Wl,--eh-frame-hdr', '-Wl,-z,max-page-size=0x4000', '-L'+str(sdk/'lib'),
-                sdk/'lib/crt1.o']+daemon_objects+daemon_libs+['-o', daemon_elf]
-    if args.production:
-        daemon_link += ['--strip-debug'] if standalone or is_zig else ['-Wl,--strip-debug']
-    run('link daemon ELF', daemon_link)
-    daemon_data = daemon_elf.read_bytes()
-    if daemon_data[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', daemon_data, 16)[0] != 3:
-        raise SystemExit('Unexpected daemon ELF output')
-    report['daemon'] = {'title_id': 'NUEX00003', 'build_id': daemon_build_id, 'sha256': sha(daemon_elf), 'bytes': len(daemon_data)}
     report['exit_import_check'] = application_exit_imports(inspect_elf(elf,sdk=sdk)['imports'])
     data = elf.read_bytes()
     if data[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H',data,18)[0] != 62:
@@ -395,13 +421,6 @@ def package(sdk, output, run, report, archive_notices):
     if data[:4] != bytes.fromhex('4f153d1d') or b'\x7fELF' not in data[:1024]:
         raise SystemExit('Unexpected fake SELF structure')
     report['conversion']=converted_image(output/'psmtp.oelf',stage/'eboot.bin')
-    (stage/'assets/misc').mkdir(parents=True, exist_ok=True)
-    run('convert daemon ELF to elevated fake SELF', [fself,'-in','daemon.elf','-out','daemon.oelf',
-        '-eboot','package/assets/misc/daemon.bin','-paid','0x3800000000000011','-authinfo',DAEMON_AUTHINFO],cwd=output)
-    daemon_self = (stage/'assets/misc/daemon.bin').read_bytes()
-    if daemon_self[:4] != bytes.fromhex('4f153d1d') or b'\x7fELF' not in daemon_self[:1024]:
-        raise SystemExit('Unexpected daemon fake SELF structure')
-    report['daemon_conversion']=converted_image(output/'daemon.oelf',stage/'assets/misc/daemon.bin')
     sfo = stage/'sce_sys/param.sfo'
     if sfo.exists(): sfo.unlink()  # exact generated build file, never user content
     run('create SFO',[pkgtool,'sfo_new',sfo])
